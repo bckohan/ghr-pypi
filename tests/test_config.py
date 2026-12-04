@@ -726,10 +726,18 @@ def test_files_symlinked_directory_dedupes_against_the_real_one(tmp_path):
 
 
 def test_files_glob_through_a_symlinked_directory_names_the_matched_file(tmp_path):
-    # "link/.." is the parent of the link's target, not the config directory
+    # The returned file must be the one the operating system matched, and the
+    # two families disagree about which that is. POSIX follows the link first,
+    # so "link/.." is the parent of the link's target. Windows collapses ".."
+    # textually before it looks at the link, so "link/.." is the config
+    # directory itself.
     make_packages(tmp_path / "real", "a-1.0.tar.gz")
     (tmp_path / "real" / "sub").mkdir()
     make_packages(tmp_path / "cfg", "decoy-1.0.tar.gz")
     symlink(tmp_path / "cfg" / "link", tmp_path / "real" / "sub")
     cfg = load(write(tmp_path / "cfg", 'files: ["link/../*.tar.gz"]\n'))
-    assert cfg.files == ((tmp_path / "real").resolve() / "a-1.0.tar.gz",)
+    if sys.platform == "win32":
+        expected = (tmp_path / "cfg").resolve() / "decoy-1.0.tar.gz"
+    else:
+        expected = (tmp_path / "real").resolve() / "a-1.0.tar.gz"
+    assert cfg.files == (expected,)
