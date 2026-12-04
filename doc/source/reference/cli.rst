@@ -7,7 +7,8 @@ Command Line Interface
 ======================
 
 ``ghr-pypi`` has three commands. ``index`` reads the releases of one or more GitHub
-repositories, collects their wheel and sdist assets, and writes a :pep:`503` package index
+repositories, collects their wheel and sdist assets — together with any local files a
+configuration file lists under :ref:`config-files` — and writes a :pep:`503` package index
 into a directory of your choosing; it never starts a server and writes nothing outside
 ``--out`` and ``--target-out``. ``extract-meta`` writes a wheel's :pep:`658` core metadata to a
 ``.metadata`` file beside it, for upload as a release asset. ``webhook`` writes a Cloudflare
@@ -53,7 +54,10 @@ never conflicts with what you typed; GitHub Actions sets it for every step,
 which is why it has to be harmless next to a config file. It still has two other
 effects whenever it is set — it supplies the index URL (see
 :ref:`the URL derivation rules <cli-url-derivation>`) and it is validated
-eagerly. If nothing names a repository, the command exits 1.
+eagerly. If nothing names a repository, the command exits 1 — with one
+exception: a config file that sets :ref:`config-files` and no ``repositories``
+is a **files-only** build, which does not fall back to ``GITHUB_REPOSITORY``
+and reads no repository at all.
 
 No arguments
 ------------
@@ -144,7 +148,8 @@ Configuration file
 
    ghr-pypi index --config index.yml --out site
 
-Required for indexing more than one repository from a fixed list, and the only
+Required for indexing more than one repository from a fixed list, the only way
+to index local files (:ref:`config-files`), and the only
 way to set ``title``, ``url``, ``templates``, ``formats``, ``missing_digest``,
 ``metadata``, ``missing_metadata``, or ``exclude_repositories``. It is also the
 only way to reach ``assets: redirect``: that mode has no command line flag, and
@@ -153,7 +158,8 @@ See :ref:`configuration` for every
 key. Repositories must be listed in the file, not on the command line — passing
 both is an error, though
 ``GITHUB_REPOSITORY`` may be set alongside a config file and is used only when
-the file omits ``repositories``. ``--mirror`` and ``--target`` are both rejected
+the file omits ``repositories`` — unless it sets :ref:`config-files`, in which
+case no repository is read. ``--mirror`` and ``--target`` are both rejected
 in this form — set ``assets: mirror`` and ``target: <name>`` in the file
 instead, so that the file remains the whole description of the build.
 
@@ -183,8 +189,8 @@ omits ``url`` — because the repository running the build is the host. Set
    Where the site is written. Defaults to ``_site``, matching
    ``actions/upload-pages-artifact``. The directory and its parents are created
    if they do not exist. Existing files are overwritten; nothing is deleted, so
-   stale projects or mirrored files from a previous build survive unless you
-   clear the directory first.
+   stale projects and mirrored or local files from a previous build survive
+   unless you clear the directory first.
 
 ``REPO...``
    Zero or more repositories to index, each as ``OWNER/NAME``. The name half may
@@ -198,15 +204,17 @@ omits ``url`` — because the repository running the build is the host. Set
    An empty value counts as unset. Must not be combined with ``--config``.
 
 ``--config PATH``
-   Path to the YAML configuration file. Its ``repositories`` key replaces the
-   positional arguments, which must then be omitted. Relative paths in the file
-   (``templates``) resolve against the file's own directory, not the working
+   Path to the YAML configuration file, which aggregates repositories and
+   local files. Its ``repositories`` key replaces the positional arguments,
+   which must then be omitted. Relative paths in the file (``templates``,
+   ``files``) resolve against the file's own directory, not the working
    directory.
 
 ``--token TOKEN``
    GitHub API token, used as a bearer token for the releases API and — under mirroring — for
-   the authenticated asset downloads. **Always required**, even for public repositories:
-   unauthenticated GitHub API requests are rate-limited far too aggressively for a build.
+   the authenticated asset downloads. **Required whenever the build reads a repository**,
+   even a public one: unauthenticated GitHub API requests are rate-limited far too
+   aggressively for a build. Not needed for a build from :ref:`config-files` alone.
 
 ``--mirror``
    Download every asset into ``<out>/files/`` and link to those copies relatively instead of
@@ -259,6 +267,9 @@ and a GitHub Actions secret cannot even be named ``GITHUB_TOKEN``, because the `
 prefix is reserved. ``extract-meta`` and ``webhook``
 read no token; neither talks to GitHub. (The Worker ``webhook`` writes needs one at run time,
 but it is bound as a Cloudflare secret at deploy time, never at generation time.)
+
+A token is required whenever the build reads a repository. A configuration with
+:ref:`config-files` and no ``repositories`` runs without one, and ignores one that is set.
 
 Inside GitHub Actions the automatically provided ``github.token`` is sufficient for the
 repository the workflow runs in, and the fallback exists exactly so it can be passed under
@@ -459,8 +470,10 @@ Exit codes
        for OWNER/NAME to <out>; see SETUP.md``. All three write to stdout.
    * - ``1``
      - The command failed. A single line beginning with ``error:`` is printed on stderr.
-       ``index`` normally writes no site at all, so nothing is deployed; three cases leave
-       content under ``--out`` anyway. Under ``assets: mirror`` each verified asset lands in
+       ``index`` normally writes no site at all, so nothing is deployed; four cases leave
+       content under ``--out`` anyway. Local files from :ref:`config-files` are copied into
+       ``<out>/files/`` before any mirroring or metadata extraction, so every failure after
+       that point leaves them there. Under ``assets: mirror`` each verified asset lands in
        ``<out>/files/`` as it is downloaded, so a mirroring failure leaves the files fetched
        so far — reused, not re-downloaded, by the next run. Under ``assets: redirect`` with
        ``missing_metadata: extract`` each extracted sidecar lands in ``<out>/_assets/`` the
@@ -483,11 +496,6 @@ Every ``index`` exit-1 condition
 The checks below run in this order; the first one that fails ends the run.
 ``extract-meta``'s failures are listed under :ref:`cli-extract-meta` above, and
 ``webhook``'s under :ref:`cli-webhook`.
-
-``error: provide --token or set GHR_PYPI_TOKEN``
-   No token was supplied, or the supplied value was empty (``GITHUB_TOKEN`` is also read, as
-   a fallback). Checked before anything else is validated, so this masks other problems until
-   it is fixed.
 
 ``error: GITHUB_REPOSITORY '...' is not OWNER/NAME``
    The environment variable is set but is not exactly two non-empty
@@ -520,9 +528,10 @@ The checks below run in this order; the first one that fails ends the run.
    The configuration file could not be read, parsed, or validated. Each message is listed
    verbatim with its cause and fix in :ref:`configuration`.
 
-``error: <path> has no 'repositories' and GITHUB_REPOSITORY is not set``
-   The config file omits ``repositories`` (or sets it to nothing) and there is
-   no environment variable to fall back to.
+``error: <path> has no 'repositories' or 'files' and GITHUB_REPOSITORY is not set``
+   The config file omits both ``repositories`` and :ref:`config-files` (or sets
+   them to nothing) and there is no environment variable to fall back to. A
+   file that sets ``files`` never reaches this: it is a files-only build.
 
 ``error: repository '...' is not OWNER/NAME``
    A positional ``REPO`` is not exactly two non-empty ``/``-separated parts. Passing a URL
@@ -540,6 +549,12 @@ The checks below run in this order; the first one that fails ends the run.
 
 ``error: provide REPO..., set GITHUB_REPOSITORY, or use --config``
    No repositories were resolved from any source.
+
+``error: provide --token or set GHR_PYPI_TOKEN``
+   No token was supplied, or the value was empty (``GITHUB_TOKEN`` is also read, as a
+   fallback), and the build has repositories to read. Checked once the configuration is
+   resolved — after every message above, so a configuration mistake is reported first — and
+   before the target is. A build from :ref:`config-files` alone never needs a token.
 
 ``error: unknown target '...'; available: ...``
    ``--target``, or the config file's ``target``, names something that is not registered.
@@ -601,14 +616,42 @@ The checks below run in this order; the first one that fails ends the run.
    An asset download failed. This happens while hashing digest-less assets under
    ``missing_digest: download``, again while mirroring, and again under
    ``assets: redirect`` while fetching a sidecar-less wheel for
-   :ref:`config-missing-metadata` ``extract``.
+   :ref:`config-missing-metadata` ``extract``. A download that stalls or is reset
+   part-way through is reported here too, not only one that never connects.
 
-``error: no package assets found in releases of <repos>; refusing to build an empty index``
-   The repositories were read successfully but contained no wheel or sdist assets in any
-   non-draft release. The index is deliberately not written, so a misconfigured run can never
-   replace a working index with an empty one. Common causes: assets attached only to draft
-   releases, a token that cannot see the releases, a repository that publishes to PyPI but
-   attaches nothing to its releases, or ``missing_digest: omit`` removing everything.
+``error: writing package metadata failed: <reason>``
+   Under ``assets: mirror``, a :pep:`658` sidecar could not be written beside a wheel in
+   ``<out>/files/`` — the output directory is not writable or is full, or something that is
+   not a file already sits at ``<wheel>.metadata``.
+
+``error: reading a local file failed: <path>: <reason>``
+   A file from :ref:`config-files` could not be read while it was being collected — it was
+   removed or became unreadable after the configuration was validated. ``<path>`` names the
+   file and ``<reason>`` is the operating system's message. Raised only for local files.
+
+``error: no package assets found in <sources>; refusing to build an empty index``
+   The sources were read successfully but yielded no wheel or sdist. ``<sources>`` is
+   ``releases of <repos>``, ``'files'``, or ``'files' or in releases of <repos>``, according
+   to which of the two the build was given. The index is deliberately not written, so a
+   misconfigured run can never replace a working index with an empty one. Common causes on
+   the release side: assets attached only to draft releases, a token that cannot see the
+   releases, a repository that publishes to PyPI but attaches nothing to its releases, or
+   ``missing_digest: omit`` removing everything. On the ``files`` side validation has already
+   guaranteed every entry a package, so this needs every local file to have been removed by
+   :ref:`config-exclude`, skipped for its filename, or ignored because it lies under the
+   output directory — the last two each with one of the warnings below.
+
+``error: copying a local file failed: <reason>``
+   A file from :ref:`config-files` could not be copied into ``<out>/files/`` — the source
+   vanished, or the output directory is not writable or is full. One reason is the build's
+   own: ``<path> changed while it was being indexed`` means the bytes copied no longer match
+   the hash taken when the file was collected, because something rewrote the file while the
+   build ran. The staged copy is removed and nothing is installed in its place; run the
+   build again once whatever writes the file has finished.
+
+``error: writing metadata for a local file failed: <reason>``
+   The :pep:`658` sidecar beside a copied local wheel could not be written into
+   ``<out>/files/``. Checked after the local files have been copied.
 
 ``error: <mirroring message>``
    A mirrored download failed verification. The messages are ``<file>: unsafe path``,
@@ -665,10 +708,22 @@ The checks below run in this order; the first one that fails ends the run.
 ------------------
 
 Diagnostics that do **not** fail the build are printed on stderr and start with ``warning:``:
-duplicate filenames across repositories, assets skipped for unsafe names, assets omitted
+duplicate filenames across repositories and local files, assets and local files skipped for
+unsafe names, a local file replacing a copy with different content in ``<out>/files/``,
+assets omitted
 under ``missing_digest: omit``, wheels whose core metadata could not be extracted, and the
 per-repository :pep:`658` metadata coverage report. They are worth reading in CI logs — an
 index can be published successfully and still be missing what you expected.
+
+Two more concern local :ref:`config-files` only, and both are described there:
+
+``warning: ignoring N file(s) under the output directory <out>; they are copies written by an earlier build``
+   ``files`` entries matched paths inside ``--out``. They are dropped before anything is
+   collected, and reported in this one line, ahead of every other warning.
+
+``warning: skipping file '<name>': <reason>``
+   A local file's name cannot be published. ``<reason>`` is ``package filenames may contain
+   only letters, digits, '.', '_', '+' and '-'`` or ``it has no project name``.
 
 Pattern expansion also reports on stderr, without the ``warning:`` prefix, because it is
 progress rather than a diagnostic — one ``expanded '<pattern>' to N repositories`` line per

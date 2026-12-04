@@ -104,7 +104,7 @@ The build job never checks the repository out. It does not need to: ``ghr-pypi``
 releases through GitHub's API, so the only inputs are the repository name and a token.
 
 ``GITHUB_TOKEN`` is the workflow's own automatically provided token. ``ghr-pypi index``
-always requires a token, even for a public repository, because unauthenticated API requests
+requires a token whenever it reads a repository, even a public one, because unauthenticated API requests
 are rate limited far too aggressively to build an index with. ``contents: read`` is all it
 needs for the repository the workflow runs in. See `automatic token authentication
 <https://docs.github.com/en/actions/tutorials/authenticate-with-github_token>`_.

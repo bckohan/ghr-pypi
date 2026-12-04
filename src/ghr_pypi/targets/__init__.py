@@ -71,11 +71,12 @@ class SiteContext:
 
     assets: AssetMode
     """Where the index's links point — ``"link"``, ``"mirror"`` or
-    ``"redirect"``. A target reads it to vary what it emits: there is no
-    ``files/`` directory to describe under ``"link"``, and ``"redirect"`` points
-    every link at the site's own ``_assets/`` paths, which something on the host
-    must be set up to serve — which is why a target only ever sees this value
-    if it declares ``supports_redirect``."""
+    ``"redirect"``. A target reads it to vary what it emits: ``files/``
+    holds mirrored assets under ``"mirror"`` and, under any mode, files indexed
+    from the local ``files`` key (:func:`ghr_pypi.index.has_local_files`), and
+    ``"redirect"`` points every link at the site's own ``_assets/`` paths, which
+    something on the host must be set up to serve — which is why a target only
+    ever sees this value if it declares ``supports_redirect``."""
 
     formats: tuple[Formats, ...]
     """Which representations were written — ``"html"``, ``"json"``, or both, in

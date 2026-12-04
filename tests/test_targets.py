@@ -271,6 +271,11 @@ def test_cloudflare_github_setup_binds_no_secrets(tmp_path):
     # the gate and both mode-specific symptoms are what the operator debugs by
     assert "o/idx" in setup
     assert "403 on a download" in setup
+    # "decided per repository" is not true of a local file, which has none
+    assert (
+        "Packages indexed from the local\n`files` key are the exception: they "
+        "belong to no repository, so anyone who\npasses the gate can download them."
+    ) in setup
 
 
 def test_cloudflare_redirect_writes_operator_artifacts_to_the_target_dir(tmp_path):
@@ -676,14 +681,16 @@ def test_nginx_serves_an_extracted_sidecar_from_disk(tmp_path):
     assert "@ghr_pypi_asset" in blocks
 
 
-def test_nginx_redirect_adds_no_location_beyond_those_two(tmp_path):
+def test_nginx_redirect_adds_no_location_beyond_those_three(tmp_path):
     # the whole shape in one assertion: an extra location is a route into the
     # site that nothing in this suite describes, and the commented /simple/
-    # stanza showing up here would mean it shipped uncommented.
+    # stanza showing up here would mean it shipped uncommented. /files/ is
+    # there although these projects hold no local file: see
+    # test_nginx_gates_files_in_redirect_mode.
     site = context(tmp_path, assets="redirect", projects=redirect_projects())
     get_target("nginx").emit(site)
     blocks = parse_nginx_locations((site.target_dir / "ghr-pypi.conf").read_text())
-    assert set(blocks) == {SERVER, "/", ASSETS, "@ghr_pypi_asset"}
+    assert set(blocks) == {SERVER, "/", ASSETS, "@ghr_pypi_asset", FILES}
 
 
 def test_nginx_refuses_a_uri_outside_the_allow_list(tmp_path):
@@ -890,3 +897,97 @@ def test_a_plugin_resolving_to_an_instance_is_skipped(monkeypatch, capsys):
     )
     assert "instance" not in available_targets()
     assert capsys.readouterr().err.count("instance") >= 1
+
+
+FILES = "^~ /files/"
+
+
+def local_entry():
+    return {
+        "filename": "loc-1.0-py3-none-any.whl",
+        "url": "../../files/loc/loc-1.0-py3-none-any.whl",
+        "sha256": "ab" * 32,
+        "size": 1,
+        "upload_time": None,
+        "api_url": "",
+        "core_metadata": False,
+        "metadata_api_url": "",
+        "source_repo": "",
+        "yanked": False,
+        "local_path": "/src/loc-1.0-py3-none-any.whl",
+    }
+
+
+def with_local(projects=None):
+    return {**(projects or {}), "loc": [local_entry()]}
+
+
+def test_cloudflare_caches_local_files_under_link(tmp_path):
+    site = context(tmp_path, assets="link", projects=with_local())
+    get_target("cloudflare").emit(site)
+    rules = parse_cloudflare_headers((site.out_dir / "_headers").read_text())
+    assert rules["/files/*"] == {"Cache-Control": "public, max-age=31536000, immutable"}
+    assert rules["/files/*.metadata"] == {"Content-Type": "application/octet-stream"}
+
+
+def test_nginx_map_skips_local_entries(tmp_path):
+    site = context(
+        tmp_path, assets="redirect", projects=with_local(redirect_projects())
+    )
+    get_target("nginx").emit(site)
+    entries = parse_nginx_map((site.target_dir / "ghr-pypi-assets.conf").read_text())
+    assert entries and not any("loc-1.0" in key for key in entries)
+
+
+def test_nginx_map_is_empty_for_a_files_only_index(tmp_path):
+    # nothing to redirect at all: the map must still be a valid, empty block
+    # rather than an error on the local entry's empty api_url
+    site = context(tmp_path, assets="redirect", projects=with_local())
+    get_target("nginx").emit(site)
+    assert parse_nginx_map((site.target_dir / "ghr-pypi-assets.conf").read_text()) == {}
+
+
+@pytest.mark.parametrize(
+    "projects",
+    [with_local(redirect_projects()), with_local(), redirect_projects()],
+    ids=["mixed", "files-only", "no-local-files"],
+)
+def test_nginx_gates_files_in_redirect_mode(tmp_path, projects):
+    # /_assets/ is the only gated prefix otherwise, and local files are real
+    # files under /files/: without this block they would be served to anyone.
+    # It does not depend on this build having a local file — files/ is never
+    # pruned, so an output directory reused from an earlier build (local files
+    # since dropped from the config, or a mirror) still holds packages there.
+    site = context(tmp_path, assets="redirect", projects=projects)
+    get_target("nginx").emit(site)
+    blocks = parse_nginx_locations((site.target_dir / "ghr-pypi.conf").read_text())
+    assert set(blocks) == {SERVER, "/", ASSETS, "@ghr_pypi_asset", FILES}
+    assert blocks[FILES] == [
+        'auth_basic "ghr-pypi"',
+        "auth_basic_user_file /etc/nginx/ghr-pypi.htpasswd",
+        "try_files $uri =404",
+    ]
+
+
+@pytest.mark.parametrize("assets", ["link", "mirror"])
+def test_nginx_leaves_files_public_outside_redirect_mode(tmp_path, assets):
+    site = context(tmp_path, assets=assets, projects=with_local())
+    get_target("nginx").emit(site)
+    blocks = parse_nginx_locations((site.target_dir / "ghr-pypi.conf").read_text())
+    assert FILES not in blocks
+
+
+def test_nginx_closing_notes_follow_the_files_gate_and_describe_it(tmp_path):
+    # the notes say "above" about both gates, so they have to come last
+    site = context(tmp_path, assets="redirect", projects=redirect_projects())
+    get_target("nginx").emit(site)
+    conf = (site.target_dir / "ghr-pypi.conf").read_text()
+    gate = conf.index("location ^~ /files/")
+    notes = conf.index("The index pages themselves are NOT behind auth_basic")
+    assert conf.index("location ^~ /_assets/") < gate < notes
+    closing = conf[gate:]
+    assert "/_assets/ and /files/, each gated by its own location block" in closing
+    assert "merge_slashes on" in closing
+    # the claim this replaced: /files/ was never behind the map
+    assert "only the\n# assets are" not in conf
+    assert "is what the map above" not in conf

@@ -236,9 +236,34 @@ location @ghr_pypi_asset {{
     proxy_intercept_errors off;
     proxy_pass {api_root}$ghr_pypi_asset;
 }}
+"""
 
-# The index pages themselves are NOT behind auth_basic above — only the
-# assets are. Uncomment this to gate the pages too:
+_FILES_LOCATION = """
+# --- /files/ ---------------------------------------------------------------
+# Emitted for every redirect build, whether or not this one indexed a local
+# file. In redirect mode the packages are private and nothing public belongs
+# under /files/, but the directory may hold packages all the same: copied
+# there from this build's `files` configuration key, or left by an earlier
+# build into the same output directory (its local files, or a mirror) —
+# nothing prunes it. They are real files outside /_assets/, so that gate never
+# sees them; this block puts them behind the same credentials.
+#
+# `^~` for the reason given above /_assets/: a regex location elsewhere in the
+# server block must not be able to take these requests out of the gate.
+location ^~ /files/ {{
+    auth_basic "ghr-pypi";
+    auth_basic_user_file /etc/nginx/ghr-pypi.htpasswd;
+    try_files $uri =404;
+}}
+"""
+
+_REDIRECT_NOTES = """
+# Both prefix gates above match the normalized URI, so they rely on nginx's
+# default `merge_slashes on`: turned off, `//files/...` skips them.
+#
+# The index pages themselves are NOT behind auth_basic — only the packages
+# are: /_assets/ and /files/, each gated by its own location block above.
+# Uncomment this to gate the pages too:
 #
 #   location /simple/ {{
 #       auth_basic "ghr-pypi";
@@ -246,9 +271,10 @@ location @ghr_pypi_asset {{
 #   }}
 #
 # Public pages listing private files is a legitimate configuration: the
-# filenames are already disclosed by any index, and the assets stay gated.
-# The reverse — gated pages, open assets — is not, and is what the map above
-# exists to prevent.
+# filenames are already disclosed by any index, and the packages stay gated.
+# The reverse — gated pages, open packages — is not, and is what those two
+# blocks exist to prevent: the allow-list map bounds what a request under
+# /_assets/ can reach upstream, it is not what keeps either prefix closed.
 """
 
 # Wheel and sdist filenames are `[A-Za-z0-9._+-]` by construction (PEP 427,
@@ -301,6 +327,8 @@ def _asset_map(site: SiteContext) -> dict[str, str]:
     claimed: dict[str, str] = {}
     for files in site.projects.values():
         for entry in files:
+            if index.is_local(entry):
+                continue  # a real file under /files/, not a redirect
             filename = entry["filename"]
             if not _SAFE_FILENAME.fullmatch(filename):
                 raise index.RedirectError(
@@ -415,6 +443,9 @@ class NginxTarget:
             snippet += _REDIRECT_LOCATION.format(
                 api_root=index.API_ROOT, api_host=urlsplit(index.API_ROOT).netloc
             )
+            # unconditional: files/ is never pruned, so what an earlier build
+            # left there must not become public when this one has no local file
+            snippet += _FILES_LOCATION.format() + _REDIRECT_NOTES.format()
         conf = site.target_dir / "ghr-pypi.conf"
         conf.write_text(snippet, encoding="utf-8")
         return (conf, *written)

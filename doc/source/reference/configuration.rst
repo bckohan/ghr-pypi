@@ -13,7 +13,8 @@ given with ``--config``. Repositories may not be given both ways at once (see
 :ref:`cli`).
 
 The configuration file is the only way to aggregate a fixed list of
-repositories into one index, and the only way to set ``title``, ``url``,
+repositories into one index, the only way to index local files (``files``), and
+the only way to set ``title``, ``url``,
 ``templates``, ``formats``, ``missing_digest``, ``metadata``,
 ``missing_metadata``, ``assets``,
 ``target``, ``auth``, ``gate_repository``, ``yanked``, ``exclude``, or
@@ -26,7 +27,7 @@ listed below, except that
 when one can be determined — see
 :ref:`which repository that names, and when there is none <cli-url-derivation>`.
 
-The file is read as YAML and its top level must be a mapping. Only the thirteen keys documented
+The file is read as YAML and its top level must be a mapping. Only the sixteen keys documented
 here — plus the deprecated ``mirror``, described under :ref:`config-assets` — are accepted;
 any other key aborts the build. Every value is validated before any network request is made,
 so a configuration mistake fails immediately and cheaply.
@@ -54,6 +55,10 @@ Summary
      - list of ``OWNER/NAME`` or ``OWNER/PATTERN``
      - ``[]``
      - Subtracts from pattern expansions only; duplicates allowed
+   * - :ref:`config-files`
+     - list of paths or globs
+     - *optional*
+     - Local wheels and sdists; always copied into ``<out>/files/``
    * - :ref:`config-templates`
      - string (path)
      - none
@@ -109,9 +114,10 @@ Keys
 ----------------
 
 :Type: list of strings
-:Default: none — falls back to ``$GITHUB_REPOSITORY``. Positional ``REPO``
-          arguments are *not* a fallback: they may not be passed alongside
-          ``--config`` at all.
+:Default: none — falls back to ``$GITHUB_REPOSITORY``, unless
+          :ref:`config-files` is set, in which case the build is files-only.
+          Positional ``REPO`` arguments are *not* a fallback: they may not be
+          passed alongside ``--config`` at all.
 :Constraints: When present, must be a non-empty list. Every entry must be a
               string of exactly two non-empty, ``/``-separated parts
               (``OWNER/NAME``). The name half may be an ``fnmatch`` pattern;
@@ -122,7 +128,8 @@ Omitting the key is useful when the file exists only to set ``title``,
 ``templates`` or ``yanked`` for the repository the build is running in: inside
 GitHub Actions ``GITHUB_REPOSITORY`` supplies the repository. Writing the key
 with no value (``repositories:``) is the same as omitting it. If nothing
-supplies a repository, the build fails rather than producing an empty index.
+supplies a repository and :ref:`config-files` is absent, the build fails rather
+than producing an empty index.
 
 The repositories whose releases are indexed. Every wheel (``.whl``) and sdist (``.tar.gz``)
 attached to any non-draft release of any listed repository becomes an entry in the index.
@@ -208,6 +215,158 @@ once.
    exclude_repositories:
      - yourorg/*-internal
      - yourorg/legacy-tool
+
+.. _config-files:
+
+``files``
+---------
+
+:Type: list of strings
+:Default: none — only release assets are indexed
+:Constraints: When present, must be a non-empty list of non-empty strings. Each entry is a
+              path or a glob, resolved relative to the **directory containing the config
+              file**. Every entry must yield at least one wheel (``.whl``) or sdist
+              (``.tar.gz``).
+
+Indexes wheels and sdists from the local filesystem — a ``dist/`` directory a workflow just
+built, a vendored wheelhouse — alone or alongside :ref:`config-repositories`. Writing the key
+with no value (``files:``) is the same as omitting it. An entry containing ``*``, ``?`` or
+``[`` is a glob; anything else is a literal path:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 76
+
+   * - Entry
+     - Contributes
+   * - a directory
+     - Every wheel and sdist directly inside it. Subdirectories are not searched.
+   * - a file
+     - That file, which must be a wheel or sdist.
+   * - a glob
+     - Every matching wheel and sdist; ``**`` matches any depth of directories. Matches that
+       are not packages are skipped, so ``dist/*`` works on a directory that also holds other
+       files.
+
+.. code-block:: yaml
+
+   files:
+     - ./dist
+     - ./extra/foo-1.0-py3-none-any.whl
+     - wheelhouse/**/*.whl
+
+An absolute path is used as given; ``~`` is not expanded. A path whose real name contains a
+glob character has to be escaped the way globs escape them — ``[[]`` for a literal ``[``.
+"Wheel or sdist" is decided by the filename suffix alone, and the file must be a regular file
+(or a link to one).
+
+**Hidden files are not picked up.** A directory entry skips every name starting with ``.``,
+and a glob's wildcards never match a leading ``.`` — ``dist/*`` passes over
+``dist/.cache.whl``, and ``**`` does not descend into ``.venv/``. A pattern that spells the
+dot out (``.wheels/*.whl``) does look inside that directory. A package file whose *own* name
+starts with ``.`` is never indexed, however it was reached: named literally, or matched by a
+pattern such as ``dist/.*``, it passes validation and is then skipped with::
+
+   warning: skipping file with unsafe name '.cache-1.0-py3-none-any.whl'
+
+**Filenames must be publishable.** A local file's name becomes a URL and its project name a
+directory, and unlike GitHub — which sanitises asset names on upload — a directory holds
+whatever it was given. So the name must consist only of letters, digits, ``.``, ``_``, ``+``
+and ``-``, and something must precede the version: a project name. Any other file passes
+validation and is then skipped, with::
+
+   warning: skipping file 'foo bar-1.0.tar.gz': package filenames may contain only letters, digits, '.', '_', '+' and '-'
+
+or, when nothing precedes the version, with::
+
+   warning: skipping file '-1.0.tar.gz': it has no project name
+
+A wheel or sdist produced by a build backend always qualifies.
+
+**Files under the output directory are ignored.** A recursive glob beside the output
+directory — ``**/*.whl`` next to the default ``--out _site`` — matches, from the second build
+on, the copies the first build wrote to ``_site/files/``. Indexing them would let the site
+shadow its own sources: a package deleted from the source would stay in the index, and a
+rebuilt one would be served stale. Every resolved path inside ``--out`` is therefore dropped
+before anything is collected, and one line reports how many::
+
+   warning: ignoring 2 file(s) under the output directory _site; they are copies written by an earlier build
+
+``<out>`` is printed as it was given on the command line. If nothing else remains, the build
+ends with the empty-index error described in :ref:`cli`.
+
+**Symlinks** are followed. A symlinked package file is indexed under the *link's* own name,
+not its target's, because the filename is what the index publishes. Every directory above
+the file is resolved, so one file reached both through a symlinked directory and through its
+real path is one file, indexed once.
+
+**Order and duplicates.** Entries are taken in the order written, and the matches of a single
+entry are sorted by path. The same path reached through two entries is indexed once,
+silently, at its first position. Two *different* paths with the same filename are both kept
+at this stage; the first one is indexed and the other is reported when the files are
+collected, naming the path that lost::
+
+   warning: duplicate asset demo_lib-1.0.tar.gz ignored (/work/b/demo_lib-1.0.tar.gz)
+
+**Local files are always copied into the site**, at ``<out>/files/<project>/<filename>``, and
+linked relatively — whatever :ref:`config-assets` says. A file has no URL of its own to link
+to, so ``assets`` governs release assets only. Each file is hashed from disk when it is
+collected, its ``upload-time`` is the file's modification time, and when
+:ref:`config-metadata` is enabled its :pep:`658` metadata is extracted beside the copy.
+:ref:`config-yanked` and :ref:`config-exclude` apply to local files exactly as to release
+assets, and :ref:`config-missing-digest` does not apply to them at all.
+
+A copy already in place with the same hash is reused. Otherwise the file is staged in a
+``.part`` file, re-hashed, and installed only if the copy matches the hash taken at
+collection — so a file rewritten while the build runs fails the build (see :ref:`cli`) rather
+than publishing a hash that a later ``pip install`` would reject.
+
+A destination that holds *different* bytes is replaced, and the build prints
+``warning: files/<project>/<filename> replaced with different content; caches holding the old
+file will fail hash verification — bump the version instead of rebuilding it``. The
+``cloudflare`` target and its Worker serve local files with a long-lived, ``immutable`` cache
+policy, so a package rebuilt under the same filename fails hash verification for anyone
+holding the old bytes. Bump the version instead.
+
+Files removed from the source are **not** pruned from ``<out>/files/``, and neither is
+anything else. That has one consequence beyond disk space. Under ``assets: mirror``, a
+release asset that has no API digest is satisfied by *any* file already at its destination,
+and a local file's destination is the same path. So in an output directory kept between
+builds, removing a ``files`` entry — or moving ``repositories`` above ``files`` — can leave
+the old local copy in place, where it is adopted as the mirrored asset of the same filename
+instead of the asset being downloaded. **Build into a clean output directory whenever you
+change where a filename comes from.**
+
+With ``files`` and no ``repositories`` the build is **files-only**: it does not fall back to
+``$GITHUB_REPOSITORY``, makes no network request, and needs no token. The variable is still
+validated when set, and still supplies the landing page's :ref:`config-url` when that key is
+omitted.
+
+**Precedence is the order of the two keys in this file.** When a local file and a release
+asset share a filename, whichever of ``files`` and ``repositories`` is written first wins, and
+the other copy is reported with the same ``warning: duplicate asset ... ignored (...)`` line,
+naming the path or URL that lost:
+
+.. code-block:: yaml
+
+   files: [./dist]          # written first: a local file overrides a release
+   repositories:
+     - yourorg/lib-one
+
+.. warning::
+
+   YAML does not treat mapping order as meaningful, so a formatter or linter that sorts keys
+   can silently flip this precedence. The duplicate warning names the copy that lost — check
+   it after reformatting.
+
+Local files are served by the site itself, so they are exactly as private as the host makes
+``/files/``. Under ``assets: link`` and ``assets: mirror`` no built-in target protects that
+path. Under ``assets: redirect`` both redirector targets put local files behind the same
+credentials as the release assets — see :ref:`targets`. Under :ref:`config-auth` ``github``
+that means the :ref:`gate repository <config-gate-repository>` alone: a local file has no
+source repository for GitHub to rule on, so **anyone whose token passes the gate can download
+every local file**. Publish a package as a release asset instead if its audience is narrower
+than the gate's.
 
 .. _config-templates:
 
@@ -375,6 +534,8 @@ at the canonical URLs through ``Accept``-header content negotiation on
               ``--config``, so it is a configuration-file mode.
 
 Decides where the file links in the index point, and therefore who serves the packages.
+Files from :ref:`config-files` are outside this choice: they are always copied into
+``<out>/files/``.
 
 ``link``
    The default. Every link points at the asset's own GitHub release URL and no package
@@ -568,6 +729,9 @@ downloading the wheel.
   is served through the redirector like any other asset. For wheels that have none,
   :ref:`config-missing-metadata` decides between extracting the metadata and warning about
   the gap.
+* **Local files** (:ref:`config-files`): metadata is extracted from every local wheel and
+  written beside its copy in ``<out>/files/``, under every ``assets`` mode. Local wheels are
+  not counted in the coverage warning above.
 
 With ``metadata: false`` no ``.metadata`` asset is ever paired, nothing is extracted, nothing
 is advertised, and the coverage warnings are suppressed. That includes redirect mode, where it
@@ -755,7 +919,7 @@ Validation runs in the order listed, so only the first problem is reported.
    configuration even though every key is optional.
 
 ``{path}: unknown key(s): {names}``
-   **Cause:** the mapping contains keys outside the thirteen documented above (and the
+   **Cause:** the mapping contains keys outside the sixteen documented above (and the
    deprecated ``mirror``); the sorted list of offenders is included.
    **Fix:** remove or rename them. Typos such as ``repository:`` or ``mirrors:`` land here.
 
@@ -783,6 +947,51 @@ Validation runs in the order listed, so only the first problem is reported.
    ``yourorg/*`` and ``yourorg/lib-*`` are not, even though they overlap.
    **Fix:** list each repository once. Overlapping *patterns* are fine — they de-duplicate at
    expansion time, first occurrence winning.
+
+``{path}: 'files' must be a non-empty list of paths``
+   **Cause:** ``files`` is present but is not a list, or is an empty list. A bare string —
+   ``files: dist`` — is the usual mistake. An absent key, or one written with no value, is
+   not an error.
+   **Fix:** write it as a YAML list, or remove the key.
+
+``{path}: 'files' entries must be strings, got {entry!r}``
+   **Cause:** an entry parsed as something other than a string.
+   **Fix:** quote it.
+
+``{path}: 'files' entries must not be empty``
+   **Cause:** an entry is an empty string or nothing but whitespace — ``- ""``. It would
+   otherwise resolve to the config file's own directory.
+   **Fix:** remove the entry, or write ``.`` if the config file's directory is what you meant.
+
+``{path}: files entry {entry!r} matched no wheels or sdists``
+   **Cause:** a glob entry matched no ``.whl`` or ``.tar.gz`` file. Remember the pattern is
+   relative to the config file, that ``*`` does not cross directories — use ``**`` — and
+   that wildcards do not match names starting with ``.``.
+   **Fix:** correct the pattern, or build the packages before building the index.
+
+``{path}: files entry {entry!r} contains no wheels or sdists``
+   **Cause:** a directory entry exists but holds no package directly inside it.
+   Subdirectories are not searched, and hidden files do not count.
+   **Fix:** point at the directory that holds the packages, or use a ``**`` glob.
+
+``{path}: files entry {entry!r} is not a wheel (.whl) or sdist (.tar.gz)``
+   **Cause:** a literal entry names a file of another kind.
+   **Fix:** name a wheel or sdist, or the directory containing them.
+
+``{path}: files entry {entry!r} not found: {resolved}``
+   **Cause:** a literal entry does not exist — or is a broken symlink, or something that is
+   neither a file nor a directory. The resolved absolute path is included.
+   **Fix:** correct the path; it is relative to the config file, not the working directory.
+
+``{path}: cannot read files entry {entry!r}: {error}``
+   **Cause:** the operating system refused while a literal entry was being resolved — most
+   often a directory the build may not list. The wrapped message is the system's own. It
+   arises for literal entries only: a glob skips a directory it cannot read instead of
+   failing, so the same directory inside a pattern surfaces as ``matched no wheels or
+   sdists`` (or as nothing at all, if the pattern matched elsewhere). Entries are
+   resolved one at a time, in order, so this can be reported for an earlier entry before any
+   of the four messages above is reported for a later one.
+   **Fix:** fix the permissions, or point the entry somewhere the build can read.
 
 ``{path}: 'exclude_repositories' must be a list of patterns``
    **Cause:** ``exclude_repositories`` is present but is not a list — a bare string is the
@@ -977,13 +1186,21 @@ the other runtime failures in :ref:`cli`.
 Complete example
 ================
 
-Every key, annotated. This configuration mirrors two named repositories and a pattern's worth
-of others into a self-contained site served from a custom domain, with overridden templates
-and both output formats.
+Every key but the two that belong to ``assets: redirect`` — :ref:`config-auth` and
+:ref:`config-gate-repository` — annotated. This configuration copies a local ``dist/``
+directory and mirrors two named repositories and a pattern's worth of others into a
+self-contained site served from a custom domain, with overridden templates and both output
+formats.
 
 .. code-block:: yaml
 
    # index.yml — passed as: ghr-pypi index --config index.yml --out site
+
+   # Optional. Local wheels and sdists: directories (scanned flat), single
+   # files, or globs, relative to THIS file. Always copied into site/files/.
+   # Written above 'repositories', so a local file wins a duplicate filename.
+   files:
+     - ./dist
 
    # Optional. Releases from these repositories are aggregated, in order.
    # On a filename collision the first repository listed wins. Omit the key to

@@ -18,7 +18,7 @@ new plans and specs there rather than in `docs/` or `doc/`.
 
 ## What This Repo Is
 
-**ghr-pypi** — Tools for creating Python package indexes from GitHub release assets.
+**ghr-pypi** — Tools for creating Python package indexes from GitHub release assets and local files.
 
 A Python library. Source lives in `src/ghr_pypi/`. Tests are in `tests/`. Documentation is in `doc/`.
 

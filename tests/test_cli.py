@@ -1,3 +1,4 @@
+import hashlib
 import json
 import urllib.error
 import zipfile
@@ -10,7 +11,7 @@ from ghr_pypi import index
 from ghr_pypi.cli import _expand_patterns, _resolve_config, app
 from ghr_pypi.config import ConfigError
 from ghr_pypi.targets import get_target
-from tests.test_index import FILTER_RELEASES, FIXTURE_RELEASES
+from tests.test_index import FILTER_RELEASES, FIXTURE_RELEASES, build_wheel_bytes
 
 runner = CliRunner()
 
@@ -1761,3 +1762,471 @@ def test_webhook_reports_an_unwritable_file(tmp_path, monkeypatch):
 def test_webhook_requires_an_index_repo(tmp_path):
     result = runner.invoke(app, ["webhook", "--out", str(tmp_path / "hook")])
     assert result.exit_code == 2
+
+
+LOCAL_WHEEL = "mirrored-7.0.0-py3-none-any.whl"
+
+
+def files_config(tmp_path, extra=""):
+    """A config beside a dist/ directory holding one real wheel."""
+    dist = tmp_path / "dist"
+    dist.mkdir(exist_ok=True)
+    (dist / LOCAL_WHEEL).write_bytes(build_wheel_bytes())
+    return config_file(tmp_path, f"files: [dist]\n{extra}")
+
+
+def no_network(monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("a files-only build must not touch the network")
+
+    monkeypatch.setattr(index, "fetch_releases", boom)
+    monkeypatch.setattr(index, "fetch_repositories", boom)
+
+
+def test_resolve_files_only_ignores_the_environment(tmp_path):
+    cfg = resolve(config=files_config(tmp_path), env_repo="host/site")
+    assert cfg.repositories == ()
+    assert len(cfg.files) == 1
+    # the URL is still derived from the environment, as for any config
+    assert cfg.url == "https://host.github.io/site/"
+
+
+def test_cli_files_only_needs_no_token(tmp_path, monkeypatch):
+    monkeypatch.delenv("GHR_PYPI_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "host/site")
+    no_network(monkeypatch)
+    out = tmp_path / "site"
+    result = runner.invoke(
+        app, ["index", "--config", str(files_config(tmp_path)), "--out", str(out)]
+    )
+    assert result.exit_code == 0, all_output(result)
+    assert (out / "files" / "mirrored" / LOCAL_WHEEL).is_file()
+    assert (out / "files" / "mirrored" / f"{LOCAL_WHEEL}.metadata").is_file()
+    page = json.loads((out / "simple" / "mirrored" / "index.json").read_text())
+    (entry,) = page["files"]
+    assert entry["url"] == f"../../files/mirrored/{LOCAL_WHEEL}"
+    assert entry["hashes"]["sha256"]
+    assert "sha256" in entry["core-metadata"]
+    assert "warning" not in all_output(result)
+
+
+def test_cli_files_metadata_false_writes_no_sidecar(tmp_path, monkeypatch):
+    no_network(monkeypatch)
+    out = tmp_path / "site"
+    cfg = files_config(tmp_path, "metadata: false\n")
+    result = runner.invoke(app, ["index", "--config", str(cfg), "--out", str(out)])
+    assert result.exit_code == 0, all_output(result)
+    assert not (out / "files" / "mirrored" / f"{LOCAL_WHEEL}.metadata").exists()
+
+
+def test_cli_token_still_required_with_repositories(tmp_path, monkeypatch):
+    monkeypatch.delenv("GHR_PYPI_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    cfg = files_config(tmp_path, "repositories: [a/b]\n")
+    result = runner.invoke(
+        app, ["index", "--config", str(cfg), "--out", str(tmp_path / "site")]
+    )
+    assert result.exit_code == 1
+    assert "provide --token or set GHR_PYPI_TOKEN" in all_output(result)
+
+
+@pytest.mark.parametrize("assets", ["link", "mirror"])
+def test_cli_mixed_sources(tmp_path, monkeypatch, assets):
+    monkeypatch.setattr(index, "fetch_releases", fetch_stub(FIXTURE_RELEASES))
+    monkeypatch.setattr(index, "hash_url", lambda url: "cafef00d")
+
+    calls = []
+
+    def fake_mirror(projects, out_dir, token, **kwargs):
+        # what the real one does to an entry, minus the download: it is handed
+        # every entry and must leave the local ones alone
+        calls.append(
+            sorted(
+                (entry["filename"], index.is_local(entry))
+                for files in projects.values()
+                for entry in files
+            )
+        )
+        for project, files in projects.items():
+            for entry in files:
+                if not index.is_local(entry):
+                    entry["sha256"] = "feedface"
+                    entry["url"] = f"../../files/{project}/{entry['filename']}"
+
+    monkeypatch.setattr(index, "mirror_files", fake_mirror)
+    cfg = files_config(
+        tmp_path, f"repositories: [a/b]\nassets: {assets}\nmetadata: false\n"
+    )
+    out = tmp_path / "site"
+    result = runner.invoke(
+        app, ["index", "--config", str(cfg), "--out", str(out), "--token", "x"]
+    )
+    assert result.exit_code == 0, all_output(result)
+    assert "wrote index for 3 project(s)" in result.output
+    assert (out / "files" / "mirrored" / LOCAL_WHEEL).is_file()
+    # the local entry is served from files/ under either mode
+    page = json.loads((out / "simple" / "mirrored" / "index.json").read_text())
+    (local,) = page["files"]
+    assert local["url"] == f"../../files/mirrored/{LOCAL_WHEEL}"
+    assert local["hashes"]["sha256"] not in ("feedface", "cafef00d")
+    # ...while the GitHub ones go wherever the mode sends them
+    page = json.loads((out / "simple" / "ghr-pypi-demo-app" / "index.json").read_text())
+    (remote,) = page["files"]
+    app_wheel = "ghr_pypi_demo_app-1.0.0-py3-none-any.whl"
+    if assets == "mirror":
+        assert calls == [
+            [
+                (app_wheel, False),
+                ("ghr_pypi_demo_lib-1.0.0-py3-none-any.whl", False),
+                ("ghr_pypi_demo_lib-1.0.0.tar.gz", False),
+                (LOCAL_WHEEL, True),
+            ]
+        ]
+        assert remote["url"] == f"../../files/ghr-pypi-demo-app/{app_wheel}"
+        assert remote["hashes"] == {"sha256": "feedface"}
+    else:
+        assert calls == []
+        assert remote["url"].startswith("https://github.com/")
+
+
+def test_cli_redirect_with_local_files(tmp_path, monkeypatch):
+    no_network(monkeypatch)
+    cfg = files_config(tmp_path, "assets: redirect\ntarget: nginx\n")
+    out = tmp_path / "site"
+    result = runner.invoke(
+        app,
+        [
+            "index",
+            "--config",
+            str(cfg),
+            "--out",
+            str(out),
+            "--target-out",
+            str(tmp_path / "ops"),
+        ],
+    )
+    assert result.exit_code == 0, all_output(result)
+    assert json.loads((out / "_assets" / "manifest.json").read_text())["assets"] == {}
+    assert (out / "files" / "mirrored" / f"{LOCAL_WHEEL}.metadata").is_file()
+    # the copied wheel is a real file outside /_assets/, so the snippet has to
+    # gate it too
+    conf = (tmp_path / "ops" / "ghr-pypi.conf").read_text(encoding="utf-8")
+    assert "location ^~ /files/" in conf
+
+
+def test_cli_reports_an_unreadable_local_file(tmp_path, monkeypatch):
+    no_network(monkeypatch)
+
+    def gone(*args, **kwargs):
+        raise index.LocalFileError("gone")
+
+    monkeypatch.setattr(index, "collect_projects", gone)
+    result = runner.invoke(
+        app,
+        [
+            "index",
+            "--config",
+            str(files_config(tmp_path)),
+            "--out",
+            str(tmp_path / "site"),
+        ],
+    )
+    assert result.exit_code == 1, all_output(result)
+    assert "error: reading a local file failed: gone" in all_output(result)
+
+
+@pytest.mark.parametrize(
+    "text, local_wins",
+    [
+        ("files: [dist]\nrepositories: [a/b]\n", True),
+        ("repositories: [a/b]\nfiles: [dist]\n", False),
+    ],
+)
+def test_cli_key_order_decides_a_duplicate(tmp_path, monkeypatch, text, local_wins):
+    name = "ghr_pypi_demo_lib-1.0.0-py3-none-any.whl"
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / name).write_bytes(build_wheel_bytes())
+    monkeypatch.setattr(index, "fetch_releases", fetch_stub(FIXTURE_RELEASES))
+    monkeypatch.setattr(index, "hash_url", lambda url: "cafef00d")
+    out = tmp_path / "site"
+    result = runner.invoke(
+        app,
+        [
+            "index",
+            "--config",
+            str(config_file(tmp_path, text + "metadata: false\n")),
+            "--out",
+            str(out),
+            "--token",
+            "x",
+        ],
+    )
+    assert result.exit_code == 0, all_output(result)
+    page = json.loads((out / "simple" / "ghr-pypi-demo-lib" / "index.json").read_text())
+    (entry,) = [f for f in page["files"] if f["filename"] == name]
+    assert entry["url"].startswith("../../files/") is local_wins
+    assert f"duplicate asset {name} ignored" in all_output(result)
+
+
+def test_cli_empty_index_names_files(tmp_path, monkeypatch):
+    no_network(monkeypatch)
+    cfg = files_config(tmp_path, 'exclude:\n  mirrored: ["7.0.0"]\n')
+    result = runner.invoke(
+        app, ["index", "--config", str(cfg), "--out", str(tmp_path / "site")]
+    )
+    assert result.exit_code == 1
+    assert "no package assets found in 'files'; refusing" in all_output(result)
+
+
+def test_cli_reports_a_local_file_that_vanished(tmp_path, monkeypatch):
+    no_network(monkeypatch)
+    cfg = files_config(tmp_path)
+
+    def gone(*args, **kwargs):
+        raise FileNotFoundError("dist/x.whl")
+
+    monkeypatch.setattr(index, "copy_local_files", gone)
+    result = runner.invoke(
+        app, ["index", "--config", str(cfg), "--out", str(tmp_path / "site")]
+    )
+    assert result.exit_code == 1
+    assert "error: copying a local file failed" in all_output(result)
+
+
+def test_cli_does_not_call_a_network_timeout_a_local_file_failure(
+    tmp_path, monkeypatch
+):
+    # TimeoutError is an OSError that is not a URLError; hash_url can raise it
+    # from inside collect_projects, in a build with no local file at all
+    monkeypatch.setattr(index, "fetch_releases", fetch_stub(FIXTURE_RELEASES))
+
+    def timed_out(url):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(index, "hash_url", timed_out)
+    result = runner.invoke(
+        app, ["index", "a/b", "--out", str(tmp_path / "site"), "--token", "x"]
+    )
+    assert result.exit_code == 1
+    assert "reading a local file failed" not in all_output(result)
+    assert "error: downloading a release asset failed: timed out" in all_output(result)
+    assert isinstance(result.exception, SystemExit), result.exception
+
+
+def test_cli_reports_an_unwritable_local_sidecar(tmp_path, monkeypatch):
+    no_network(monkeypatch)
+    out = tmp_path / "site"
+    # a directory where the sidecar goes: the write fails for real
+    (out / "files" / "mirrored" / f"{LOCAL_WHEEL}.metadata").mkdir(parents=True)
+    result = runner.invoke(
+        app, ["index", "--config", str(files_config(tmp_path)), "--out", str(out)]
+    )
+    assert result.exit_code == 1, all_output(result)
+    assert "error: writing metadata for a local file failed: " in all_output(result)
+    assert isinstance(result.exception, SystemExit), result.exception
+
+
+def test_cli_redirect_mixes_github_assets_and_local_files(tmp_path, monkeypatch):
+    cfg = files_config(
+        tmp_path,
+        "repositories: [a/b]\nassets: redirect\ntarget: nginx\n"
+        "missing_metadata: warn\n",
+    )
+    result = _target_run(
+        tmp_path,
+        monkeypatch,
+        get_target("nginx"),
+        config=cfg,
+        releases=redirect_releases(_asset(WHEEL, 11)),
+    )
+    assert result.exit_code == 0, all_output(result)
+    site = tmp_path / "site"
+    # only the GitHub asset is redirected...
+    manifest = json.loads((site / "_assets" / "manifest.json").read_text())
+    assert manifest["assets"] == {"11": {"repo": "a/b", "filename": WHEEL}}
+    # ...the local file is a real file in the site, sidecar and all
+    assert (site / "files" / "mirrored" / LOCAL_WHEEL).is_file()
+    assert (site / "files" / "mirrored" / f"{LOCAL_WHEEL}.metadata").is_file()
+    assert not (site / "_assets" / "11").exists()
+    page = (site / "simple" / "mirrored" / "index.html").read_text()
+    assert f'href="../../files/mirrored/{LOCAL_WHEEL}#sha256=' in page
+    page = (site / "simple" / "ghr-pypi-demo-lib" / "index.html").read_text()
+    assert f'href="../../_assets/11/{WHEEL}' in page
+    assert "https://github.com/a/b/releases/download" not in page
+    # the warning counts GitHub wheels only: the local one has its sidecar
+    assert "warning: a/b: 1 of 1 wheels have no .metadata asset" in all_output(result)
+    conf = (tmp_path / "ops" / "ghr-pypi.conf").read_text(encoding="utf-8")
+    assert "location ^~ /files/" in conf
+    assets_conf = (tmp_path / "ops" / "ghr-pypi-assets.conf").read_text(
+        encoding="utf-8"
+    )
+    assert f"/_assets/11/{WHEEL}" in assets_conf
+    assert LOCAL_WHEEL not in assets_conf
+
+
+def test_cli_files_only_mirror_extracts_metadata(tmp_path, monkeypatch):
+    # nothing stubbed but the network: the real mirror_files has to skip the
+    # local entry and the mirror-mode extraction has to cover it
+    no_network(monkeypatch)
+    out = tmp_path / "site"
+    cfg = files_config(tmp_path, "assets: mirror\n")
+    result = runner.invoke(app, ["index", "--config", str(cfg), "--out", str(out)])
+    assert result.exit_code == 0, all_output(result)
+    wheel = out / "files" / "mirrored" / LOCAL_WHEEL
+    sidecar = out / "files" / "mirrored" / f"{LOCAL_WHEEL}.metadata"
+    assert wheel.read_bytes() == (tmp_path / "dist" / LOCAL_WHEEL).read_bytes()
+    assert sidecar.is_file()
+    page = json.loads((out / "simple" / "mirrored" / "index.json").read_text())
+    (entry,) = page["files"]
+    assert entry["url"] == f"../../files/mirrored/{LOCAL_WHEEL}"
+    assert entry["core-metadata"] == {
+        "sha256": hashlib.sha256(sidecar.read_bytes()).hexdigest()
+    }
+    assert "warning" not in all_output(result)
+
+
+def test_cli_ignores_local_files_under_the_output_directory(tmp_path, monkeypatch):
+    # a recursive glob beside the output directory matches the site's own
+    # copies on the second build; they sort ahead of the sources ("_site" <
+    # "dist"), so without the filter they would win and serve stale packages
+    no_network(monkeypatch)
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    kept, deleted = "alpha-1.0-py3-none-any.whl", "alpha-2.0-py3-none-any.whl"
+    (dist / kept).write_bytes(build_wheel_bytes())
+    (dist / deleted).write_bytes(build_wheel_bytes())
+    cfg = config_file(tmp_path, 'files: ["**/*.whl"]\n')
+    out = tmp_path / "_site"
+    args = ["index", "--config", str(cfg), "--out", str(out)]
+
+    first = runner.invoke(app, args)
+    assert first.exit_code == 0, all_output(first)
+    assert "ignoring" not in all_output(first)
+    assert (out / "files" / "alpha" / deleted).is_file()
+
+    rebuilt = build_wheel_bytes(b"Metadata-Version: 2.1\nName: alpha\nVersion: 1.0\n")
+    (dist / kept).write_bytes(rebuilt)
+    (dist / deleted).unlink()
+
+    second = runner.invoke(app, args)
+    output = all_output(second)
+    assert second.exit_code == 0, output
+    page = json.loads((out / "simple" / "alpha" / "index.json").read_text())
+    assert [
+        (entry["filename"], entry["hashes"]["sha256"]) for entry in page["files"]
+    ] == [(kept, hashlib.sha256(rebuilt).hexdigest())]
+    assert (
+        f"warning: ignoring 2 file(s) under the output directory {out}; "
+        "they are copies written by an earlier build"
+    ) in output
+    assert "duplicate asset" not in output
+
+
+def test_cli_only_output_directory_copies_is_an_empty_index(tmp_path, monkeypatch):
+    no_network(monkeypatch)
+    out = tmp_path / "_site"
+    stale = out / "files" / "mirrored"
+    stale.mkdir(parents=True)
+    (stale / LOCAL_WHEEL).write_bytes(build_wheel_bytes())
+    cfg = config_file(tmp_path, 'files: ["**/*.whl"]\n')
+    result = runner.invoke(app, ["index", "--config", str(cfg), "--out", str(out)])
+    assert result.exit_code == 1
+    output = all_output(result)
+    assert "warning: ignoring 1 file(s) under the output directory" in output
+    assert "no package assets found in 'files'; refusing" in output
+
+
+def test_cli_skips_a_local_file_with_no_project_name(tmp_path, monkeypatch):
+    # its page would be simple//index.html — the root index itself
+    no_network(monkeypatch)
+    cfg = files_config(tmp_path)
+    (tmp_path / "dist" / "-1.0.tar.gz").write_bytes(b"x")
+    out = tmp_path / "site"
+    result = runner.invoke(app, ["index", "--config", str(cfg), "--out", str(out)])
+    assert result.exit_code == 0, all_output(result)
+    assert "warning: skipping file '-1.0.tar.gz'" in all_output(result)
+    assert sorted(path.name for path in (out / "simple").iterdir()) == [
+        "index.html",
+        "index.json",
+        "mirrored",
+    ]
+    root = json.loads((out / "simple" / "index.json").read_text())
+    assert root["projects"] == [{"name": "mirrored"}]
+    assert [path.name for path in (out / "files").iterdir()] == ["mirrored"]
+
+
+def test_cli_local_file_link_reaches_the_copy_under_a_normalized_name(
+    tmp_path, monkeypatch
+):
+    no_network(monkeypatch)
+    name = "Alpha_Pkg-2.0-py3-none-any.whl"
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / name).write_bytes(build_wheel_bytes())
+    out = tmp_path / "site"
+    cfg = config_file(tmp_path, "files: [dist]\n")
+    result = runner.invoke(app, ["index", "--config", str(cfg), "--out", str(out)])
+    assert result.exit_code == 0, all_output(result)
+    # listed rather than probed: a case-insensitive filesystem would answer
+    # for "Alpha_Pkg" too
+    assert [path.name for path in (out / "simple").iterdir() if path.is_dir()] == [
+        "alpha-pkg"
+    ]
+    assert [path.name for path in (out / "files").iterdir()] == ["alpha-pkg"]
+    project_dir = out / "simple" / "alpha-pkg"
+    (entry,) = json.loads((project_dir / "index.json").read_text())["files"]
+    target = (project_dir / entry["url"]).resolve()
+    assert target == (out / "files" / "alpha-pkg" / name).resolve()
+    assert target.read_bytes() == (dist / name).read_bytes()
+    assert f'href="{entry["url"]}#sha256=' in (project_dir / "index.html").read_text()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [TimeoutError("timed out"), ConnectionResetError("reset by peer")],
+)
+def test_cli_mirror_reports_a_download_that_dies_mid_body(
+    tmp_path, monkeypatch, failure
+):
+    # urllib wraps a failed connect in URLError, but a read that stalls or is
+    # reset arrives raw; neither may reach the user as a traceback
+    monkeypatch.setattr(index, "fetch_releases", fetch_stub(FIXTURE_RELEASES))
+
+    def dies(projects, out_dir, token, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(index, "mirror_files", dies)
+    result = runner.invoke(
+        app,
+        ["index", "a/b", "--out", str(tmp_path / "site"), "--token", "x", "--mirror"],
+    )
+    assert result.exit_code == 1
+    assert "error: downloading a release asset failed: " in all_output(result)
+    assert isinstance(result.exception, SystemExit), result.exception
+
+
+def test_cli_reports_a_listing_that_times_out(tmp_path, monkeypatch):
+    def timed_out(repo, token):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(index, "fetch_releases", timed_out)
+    result = runner.invoke(
+        app, ["index", "a/b", "--out", str(tmp_path / "site"), "--token", "x"]
+    )
+    assert result.exit_code == 1
+    assert "error: GitHub API request for a/b failed: timed out" in all_output(result)
+    assert isinstance(result.exception, SystemExit), result.exception
+
+
+def test_cli_mirror_reports_an_unwritable_sidecar(tmp_path, monkeypatch):
+    no_network(monkeypatch)
+    out = tmp_path / "site"
+    # a directory where the sidecar goes: the write fails for real
+    (out / "files" / "mirrored" / f"{LOCAL_WHEEL}.metadata").mkdir(parents=True)
+    cfg = files_config(tmp_path, "assets: mirror\n")
+    result = runner.invoke(app, ["index", "--config", str(cfg), "--out", str(out)])
+    assert result.exit_code == 1, all_output(result)
+    assert "error: writing package metadata failed: " in all_output(result)
+    assert isinstance(result.exception, SystemExit), result.exception

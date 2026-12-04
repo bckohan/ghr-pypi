@@ -39,12 +39,25 @@ The releases were read successfully and contained nothing indexable. In order of
   to hit, because it pulls in every repository the token can read whether or not it
   publishes packages; the index is empty only when *none* of them do.
 
+With :ref:`config-files` in the configuration the line names that source instead of, or as
+well as, the repositories::
+
+   error: no package assets found in 'files'; refusing to build an empty index
+   error: no package assets found in 'files' or in releases of yourorg/yourrepo; refusing to
+   build an empty index
+
+Validation has already guaranteed every ``files`` entry at least one package, so on that side
+an empty result means each local file was dropped afterwards — by :ref:`config-exclude`,
+skipped for its filename, or ignored because it lies under the output directory. The last two
+each print a warning; see :ref:`howto-build-failed-warnings` below.
+
 The other error lines
 =====================
 
 ``error: provide --token or set GHR_PYPI_TOKEN``
-   Checked before anything else, so it masks other problems until you fix it. A token is
-   required even for public repositories.
+   Checked once the configuration is resolved, and only when the build reads a repository —
+   so a configuration error is reported ahead of it, and a build from :ref:`config-files`
+   alone never sees it. A token is required even for public repositories.
 
 ``error: GitHub API request for <repo> failed: ...``
    Bad, expired or under-scoped token; a repository that does not exist as far as this token
@@ -61,9 +74,9 @@ The other error lines
    repositories into the file's ``repositories`` key. ``GITHUB_REPOSITORY``
    does not trigger this — it is used only when the file omits the key.
 
-``error: <path> has no 'repositories' and GITHUB_REPOSITORY is not set``
-   The config file omits ``repositories`` and there is nothing to fall back to.
-   Add the key, or pass the repository in the environment.
+``error: <path> has no 'repositories' or 'files' and GITHUB_REPOSITORY is not set``
+   The config file omits both ``repositories`` and :ref:`config-files`, and there is nothing
+   to fall back to. Add either key, or pass the repository in the environment.
 
 ``error: GITHUB_REPOSITORY 'x' is not OWNER/NAME``
    The environment variable is malformed. It is validated whenever it is set,
@@ -126,6 +139,21 @@ The other error lines
 ``error: downloading a release asset failed: ...``
    A file transfer failed — while hashing digest-less assets, or while mirroring.
 
+``error: reading a local file failed: <path>: ...``
+   A file from :ref:`config-files` was removed or became unreadable after the configuration
+   was validated and before it was hashed. Usually something else is still writing to, or
+   cleaning, the directory being indexed.
+
+``error: copying a local file failed: ...``
+   A local file could not be copied into ``<out>/files/`` — the source vanished, or the
+   output directory is unwritable or full. ``<path> changed while it was being indexed``
+   means the file was rewritten while the build ran; run the build again once whatever
+   writes it has finished.
+
+``error: writing metadata for a local file failed: ...``
+   The :pep:`658` sidecar beside a copied local wheel could not be written into
+   ``<out>/files/`` — again an unwritable or full output directory.
+
 ``error: <target> target failed: ...``
    The deployment target could not write its artifacts — an unwritable ``--target-out``, a
    full disk. **The index itself is complete**: targets run after the whole site is written,
@@ -140,12 +168,29 @@ The other error lines
 Exit status 2, with usage text, means the command line itself did not parse (an unknown
 option, a missing option value).
 
+.. _howto-build-failed-warnings:
+
 Warnings are not failures
 =========================
 
 Lines beginning with ``warning:`` never stop the build: duplicate filenames, unsafe asset
 names, omitted assets, unreadable wheels, and the :pep:`658` coverage report. An index can be
 published successfully and still be missing what you expected, so read them.
+
+Three of them explain a local file from :ref:`config-files` that is missing from the index:
+
+``warning: ignoring N file(s) under the output directory <out>; they are copies written by an earlier build``
+   A ``files`` entry — typically a recursive glob such as ``**/*.whl`` — reaches into
+   ``--out``, where an earlier build left its own copies under ``files/``. They are never
+   indexed, so the packages come from their real sources. Harmless; narrow the glob, or move
+   the output directory, to silence it.
+
+``warning: skipping file '<name>': package filenames may contain only letters, digits, '.', '_', '+' and '-'``
+   The filename holds a character — a space, ``#``, ``?`` — that would break its link in the
+   index. Rename the file; a correctly built wheel or sdist never has such a name.
+
+``warning: skipping file '<name>': it has no project name``
+   Nothing precedes the version in the filename (``-1.0.tar.gz``). Rename the file.
 
 Next
 ====

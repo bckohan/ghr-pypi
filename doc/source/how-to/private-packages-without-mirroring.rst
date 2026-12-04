@@ -200,6 +200,10 @@ manifest — even to a token GitHub will refuse every download for. Per-reposito
 granularity applies to packages, not pages. If the catalog itself must be compartmented,
 run separate indexes.
 
+Files indexed from :ref:`config-files` are the exception to per-repository downloads. They
+are static files in the site with no source repository, so the gate is the only check: every
+token that can read the gate repository can download every local file.
+
 The failure map, which is deliberately different from shared-credential mode:
 
 * ``401`` (with the Basic challenge) — no credentials, or a token that cannot read the gate
@@ -318,14 +322,16 @@ else.
 What ends up behind the password, and what does not
 ----------------------------------------------------
 
-Only ``/_assets/``. The index pages are served openly, which is the opposite of the Cloudflare
-deployment — advanced mode routes *every* request through the Worker, so its Basic auth gates
-the whole site. Both are defensible: the filenames a private index lists are disclosed by any
-index, and the assets themselves stay gated either way. The generated config carries a
-commented-out ``location /simple/`` stanza that closes the gap, and
-``site/_assets/manifest.json`` — which does map every file back to its source repository — is
-already covered by the ``/_assets/`` rule. Uncomment the stanza if your *project names* are
-themselves sensitive.
+Only ``/_assets/`` — and ``/files/``, which the snippet gates with the same ``auth_basic`` in
+every ``assets: redirect`` build, since local :ref:`config-files` are copied into the site
+rather than redirected and the output directory is never pruned. The index pages are served
+openly, which is the opposite of the Cloudflare deployment — advanced mode routes *every*
+request through the Worker, so its Basic auth gates the whole site. Both are defensible: the
+filenames a private index lists are disclosed by any index, and the assets themselves stay gated
+either way. The generated config carries a commented-out ``location /simple/`` stanza that
+closes the gap, and ``site/_assets/manifest.json`` — which does map every file back to its
+source repository — is already covered by the ``/_assets/`` rule. Uncomment the stanza if your
+*project names* are themselves sensitive.
 
 The ``^~`` on the ``/_assets/`` location is load-bearing, and it is the part most likely to be
 tidied away by someone reformatting the config later. A plain prefix location loses to *any*

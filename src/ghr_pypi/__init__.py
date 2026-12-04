@@ -9,7 +9,7 @@ r"""
    ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝    ╚═╝        ╚═╝   ╚═╝     ╚═╝
 
 
-Tools for creating Python package indexes from GitHub release assets.
+Tools for creating Python package indexes from GitHub release assets and local files.
 """
 
 from importlib.metadata import version

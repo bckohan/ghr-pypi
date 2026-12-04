@@ -1,9 +1,11 @@
 import hashlib
 import io
 import json
+import os
 import tempfile
 import urllib.error
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -1626,3 +1628,326 @@ def test_redirect_metadata_url_is_the_sidecar_path(tmp_path):
     index.redirect_urls(projects)
     url = projects["demo"][0]["url"]
     assert (tmp_path / (url.removeprefix("../../") + ".metadata")).is_file()
+
+
+LOCAL_WHEEL = "mirrored-7.0.0-py3-none-any.whl"
+
+
+def local_files(tmp_path, *names, payload=None):
+    """Write package files under tmp_path/src and return their paths."""
+    source = tmp_path / "src"
+    source.mkdir(exist_ok=True)
+    paths = []
+    for name in names:
+        path = source / name
+        path.write_bytes(payload if payload is not None else build_wheel_bytes())
+        paths.append(path)
+    return paths
+
+
+def test_collect_local_file_entry(tmp_path):
+    (path,) = local_files(tmp_path, LOCAL_WHEEL)
+    os.utime(path, (1_700_000_000, 1_700_000_000))
+    projects = index.collect_projects([], files=[path])
+    (entry,) = projects["mirrored"]
+    assert entry == {
+        "filename": LOCAL_WHEEL,
+        "url": f"../../files/mirrored/{LOCAL_WHEEL}",
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "size": path.stat().st_size,
+        "upload_time": "2023-11-14T22:13:20Z",
+        "api_url": "",
+        "core_metadata": False,
+        "metadata_api_url": "",
+        "source_repo": "",
+        "yanked": False,
+        "local_path": str(path),
+    }
+    assert index.is_local(entry)
+    assert index.has_local_files(projects)
+
+
+def test_github_entries_are_not_local():
+    projects = index.collect_projects(FIXTURE_RELEASES, hash_url=fake_hash)
+    entries = [entry for files in projects.values() for entry in files]
+    assert entries
+    assert all(entry["local_path"] == "" for entry in entries)
+    assert not index.has_local_files(projects)
+
+
+def test_is_local_tolerates_an_entry_without_the_key():
+    # entries built by hand, by tests or plugins, predate the field
+    assert not index.is_local(redirect_entry())
+
+
+def local_duplicate(tmp_path):
+    name = "ghr_pypi_demo_lib-1.0.0-py3-none-any.whl"
+    return local_files(tmp_path, name), name
+
+
+def test_local_file_wins_a_duplicate_when_files_come_first(tmp_path, capsys):
+    paths, name = local_duplicate(tmp_path)
+    projects = index.collect_projects(
+        FIXTURE_RELEASES, hash_url=fake_hash, files=paths, files_first=True
+    )
+    kept = [e for e in projects["ghr-pypi-demo-lib"] if e["filename"] == name]
+    assert len(kept) == 1 and index.is_local(kept[0])
+    assert (
+        f"warning: duplicate asset {name} ignored (https://" in capsys.readouterr().err
+    )
+
+
+def test_release_wins_a_duplicate_when_repositories_come_first(tmp_path, capsys):
+    paths, name = local_duplicate(tmp_path)
+    projects = index.collect_projects(
+        FIXTURE_RELEASES, hash_url=fake_hash, files=paths, files_first=False
+    )
+    kept = [e for e in projects["ghr-pypi-demo-lib"] if e["filename"] == name]
+    assert len(kept) == 1 and not index.is_local(kept[0])
+    assert (
+        f"warning: duplicate asset {name} ignored ({paths[0]})"
+        in capsys.readouterr().err
+    )
+
+
+def test_local_files_honor_exclude_and_yank(tmp_path):
+    paths = local_files(tmp_path, "pkg-1.0.tar.gz", "pkg-2.0.tar.gz", payload=b"x")
+    filters = Filters(yanked={"pkg": {"2.0": "bad"}}, exclude={"pkg": ("1.0",)})
+    projects = index.collect_projects([], files=paths, filters=filters)
+    assert [(e["filename"], e["yanked"]) for e in projects["pkg"]] == [
+        ("pkg-2.0.tar.gz", "bad")
+    ]
+
+
+def test_local_file_with_an_unsafe_name_is_skipped(tmp_path, capsys):
+    paths = local_files(tmp_path, ".hidden-1.0.tar.gz", payload=b"x")
+    assert index.collect_projects([], files=paths) == {}
+    assert "unsafe name" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "a#b-1.0.tar.gz",
+        "q?x=1-1.0.tar.gz",
+        "foo bar-1.0.tar.gz",
+        "new\nline-1.0.tar.gz",
+        "-1.0.tar.gz",
+    ],
+)
+def test_local_file_outside_the_filename_character_set_is_skipped(
+    tmp_path, capsys, name
+):
+    # never created: several of these names cannot exist on Windows, and a
+    # skipped file must not be read anyway
+    assert index.collect_projects([], files=[tmp_path / name]) == {}
+    assert f"warning: skipping file {name!r}: " in capsys.readouterr().err
+
+
+def test_local_file_charset_warnings_say_why(tmp_path, capsys):
+    index.collect_projects(
+        [], files=[tmp_path / "foo bar-1.0.tar.gz", tmp_path / "-1.0.tar.gz"]
+    )
+    err = capsys.readouterr().err
+    assert (
+        "warning: skipping file 'foo bar-1.0.tar.gz': package filenames may "
+        "contain only letters, digits, '.', '_', '+' and '-'"
+    ) in err
+    assert "warning: skipping file '-1.0.tar.gz': it has no project name" in err
+
+
+def test_copy_local_files_copies_into_the_site(tmp_path):
+    (path,) = local_files(tmp_path, LOCAL_WHEEL)
+    projects = index.collect_projects([], files=[path])
+    out = tmp_path / "site"
+    index.copy_local_files(projects, out)
+    dest = out / "files" / "mirrored" / LOCAL_WHEEL
+    assert dest.read_bytes() == path.read_bytes()
+    assert not list(dest.parent.glob("*.part"))
+
+
+def test_copy_local_files_reuses_an_identical_copy(tmp_path, monkeypatch):
+    (path,) = local_files(tmp_path, LOCAL_WHEEL)
+    projects = index.collect_projects([], files=[path])
+    out = tmp_path / "site"
+    index.copy_local_files(projects, out)
+
+    def explode(*args, **kwargs):
+        raise AssertionError("an identical file must not be copied again")
+
+    monkeypatch.setattr(index.shutil, "copyfile", explode)
+    index.copy_local_files(projects, out)
+
+
+def test_copy_local_files_replaces_a_stale_copy(tmp_path):
+    (path,) = local_files(tmp_path, LOCAL_WHEEL)
+    projects = index.collect_projects([], files=[path])
+    dest = tmp_path / "site" / "files" / "mirrored" / LOCAL_WHEEL
+    dest.parent.mkdir(parents=True)
+    dest.write_bytes(b"stale")
+    index.copy_local_files(projects, tmp_path / "site")
+    assert dest.read_bytes() == path.read_bytes()
+
+
+def test_copy_local_files_ignores_github_entries(tmp_path):
+    projects = index.collect_projects(FIXTURE_RELEASES, hash_url=fake_hash)
+    index.copy_local_files(projects, tmp_path / "site")
+    assert not (tmp_path / "site").exists()
+
+
+def mixed_projects(tmp_path):
+    """One local wheel plus one redirect-shaped GitHub wheel."""
+    (path,) = local_files(tmp_path, LOCAL_WHEEL)
+    projects = index.collect_projects([], files=[path])
+    projects["demo"] = [redirect_entry(metadata_id="12", core_metadata=True)]
+    return projects
+
+
+def test_github_only_steps_skip_local_entries(tmp_path):
+    projects = mixed_projects(tmp_path)
+    local = projects["mirrored"][0]
+    url = local["url"]
+    out = tmp_path / "site"
+
+    index.redirect_urls(projects)
+    assert local["url"] == url
+    index.extract_missing_metadata(projects, out, "tok", opener=exploding_opener)
+    manifest = json.loads(index.write_manifest(projects, out).read_text())
+    assert list(manifest["assets"]) == ["11"]
+    assert index.metadata_coverage(projects) == {"o/r": (0, 1)}
+
+
+def test_mirror_files_skips_local_entries(tmp_path):
+    (path,) = local_files(tmp_path, LOCAL_WHEEL)
+    projects = index.collect_projects([], files=[path])
+    index.mirror_files(projects, tmp_path / "site", "tok", opener=exploding_opener)
+    assert not (tmp_path / "site" / "files").exists()
+
+
+def test_extract_metadata_local_only(tmp_path, capsys):
+    projects = mixed_projects(tmp_path)
+    out = tmp_path / "site"
+    index.copy_local_files(projects, out)
+    index.extract_metadata(projects, out, local_only=True)
+    local = projects["mirrored"][0]
+    sidecar = out / "files" / "mirrored" / f"{LOCAL_WHEEL}.metadata"
+    assert local["core_metadata"] == hashlib.sha256(sidecar.read_bytes()).hexdigest()
+    # the GitHub wheel was neither read nor downgraded
+    assert projects["demo"][0]["core_metadata"] is True
+    assert capsys.readouterr().err == ""
+
+
+def test_non_package_path_is_ignored(tmp_path):
+    # the file need not exist: the name check precedes any stat
+    assert index.collect_projects([], files=[tmp_path / "notes.txt"]) == {}
+
+
+def test_copy_local_files_rejects_a_file_changed_since_collection(tmp_path):
+    (path,) = local_files(tmp_path, LOCAL_WHEEL)
+    projects = index.collect_projects([], files=[path])
+    path.write_bytes(b"rewritten after collection")
+    out = tmp_path / "site"
+    with pytest.raises(OSError, match="changed while"):
+        index.copy_local_files(projects, out)
+    dest = out / "files" / "mirrored" / LOCAL_WHEEL
+    assert not dest.exists()
+    assert not list(dest.parent.glob("*.part"))
+
+
+def test_copy_local_files_removes_the_part_file_on_failure(tmp_path, monkeypatch):
+    (path,) = local_files(tmp_path, LOCAL_WHEEL)
+    projects = index.collect_projects([], files=[path])
+    dest = tmp_path / "site" / "files" / "mirrored" / LOCAL_WHEEL
+    dest.parent.mkdir(parents=True)
+    dest.write_bytes(b"stale")
+
+    def fail_midway(src, dst):
+        Path(dst).write_bytes(b"par")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(index.shutil, "copyfile", fail_midway)
+    with pytest.raises(OSError):
+        index.copy_local_files(projects, tmp_path / "site")
+    assert dest.read_bytes() == b"stale"
+    assert not list(dest.parent.glob("*.part"))
+
+
+def test_same_filename_at_two_local_paths_keeps_the_first(tmp_path, capsys):
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    a_dir.mkdir()
+    b_dir.mkdir()
+    a_path, b_path = a_dir / "pkg-1.0.tar.gz", b_dir / "pkg-1.0.tar.gz"
+    a_path.write_bytes(b"first")
+    b_path.write_bytes(b"second")
+    projects = index.collect_projects([], files=[a_path, b_path])
+    (entry,) = projects["pkg"]
+    assert entry["local_path"] == str(a_path)
+    assert f"ignored ({b_path})" in capsys.readouterr().err
+
+
+def test_extract_metadata_reads_a_local_wheel_in_mirror_mode(tmp_path):
+    (path,) = local_files(tmp_path, LOCAL_WHEEL)
+    projects = index.collect_projects([], files=[path])
+    out = tmp_path / "site"
+    index.copy_local_files(projects, out)
+    index.extract_metadata(projects, out)
+    sidecar = out / "files" / "mirrored" / f"{LOCAL_WHEEL}.metadata"
+    entry = projects["mirrored"][0]
+    assert entry["core_metadata"] == hashlib.sha256(sidecar.read_bytes()).hexdigest()
+
+
+def test_excluded_local_and_release_duplicates_warn_about_nothing(tmp_path, capsys):
+    paths = local_files(tmp_path, "dupe-1.0.0-py3-none-any.whl")
+    projects = index.collect_projects(
+        DUPLICATE_FILENAME_RELEASES,
+        hash_url=never_hash,
+        filters=Filters(exclude={"dupe": ("1.0.0",)}),
+        files=paths,
+    )
+    assert projects == {}
+    assert capsys.readouterr().err == ""
+
+
+def test_collect_reports_a_local_file_that_cannot_be_read(tmp_path):
+    # listed by the config's glob, gone by the time it is read
+    (path,) = local_files(tmp_path, LOCAL_WHEEL)
+    path.unlink()
+    with pytest.raises(index.LocalFileError) as raised:
+        index.collect_projects([], files=[path])
+    assert str(path) in str(raised.value)
+    assert isinstance(raised.value.__cause__, FileNotFoundError)
+
+
+def test_local_file_error_is_not_an_oserror():
+    # the CLI tells a local read failure from a network one by type, and
+    # TimeoutError and ConnectionResetError are OSErrors
+    assert not issubclass(index.LocalFileError, OSError)
+
+
+REPLACED = (
+    f"warning: files/mirrored/{LOCAL_WHEEL} replaced with different content; "
+    "caches holding the old file will fail hash verification — bump the "
+    "version instead of rebuilding it"
+)
+
+
+def test_copy_local_files_warns_when_it_replaces_different_content(tmp_path, capsys):
+    (path,) = local_files(tmp_path, LOCAL_WHEEL)
+    projects = index.collect_projects([], files=[path])
+    dest = tmp_path / "site" / "files" / "mirrored" / LOCAL_WHEEL
+    dest.parent.mkdir(parents=True)
+    dest.write_bytes(b"the build this filename was first published from")
+    index.copy_local_files(projects, tmp_path / "site")
+    assert dest.read_bytes() == path.read_bytes()
+    captured = capsys.readouterr()
+    assert captured.err.splitlines() == [REPLACED]
+    assert captured.out == ""
+
+
+def test_copy_local_files_is_silent_on_first_copy_and_identical_reuse(tmp_path, capsys):
+    (path,) = local_files(tmp_path, LOCAL_WHEEL)
+    projects = index.collect_projects([], files=[path])
+    index.copy_local_files(projects, tmp_path / "site")
+    assert capsys.readouterr().err == ""
+    index.copy_local_files(projects, tmp_path / "site")
+    assert capsys.readouterr().err == ""
