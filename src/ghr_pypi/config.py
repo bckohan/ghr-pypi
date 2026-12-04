@@ -1,5 +1,6 @@
 """Load and validate the YAML configuration for multi-repository indexes."""
 
+import glob
 import re
 import sys
 from collections.abc import Mapping
@@ -23,6 +24,7 @@ AuthMode = Literal["basic", "github"]
 
 _KNOWN_KEYS = {
     "repositories",
+    "files",
     "templates",
     "title",
     "url",
@@ -71,9 +73,10 @@ _PATTERN_CHARS = "*?["
 
 
 def is_pattern(name: str) -> bool:
-    """Return True when a repository name half is an ``fnmatch`` pattern.
+    """Return True when ``name`` is an ``fnmatch`` pattern rather than a literal.
 
-    The character set is exactly what ``fnmatch`` treats as special — testing
+    Classifies both the name half of a repository and a ``files`` entry. The
+    character set is exactly what ``fnmatch`` treats as special — testing
     only for ``*`` and ``?`` would silently read ``yourorg/lib-[ab]`` as a
     literal repository name.
     """
@@ -191,11 +194,24 @@ class Config:
     """Validated build configuration.
 
     An empty ``repositories`` means the key was not configured, not that the
-    index should contain nothing; the caller must supply the repositories
-    from elsewhere.
+    index should contain nothing; unless ``files`` is set, the caller must
+    supply the repositories from elsewhere.
     """
 
     repositories: tuple[str, ...] = ()
+    files: tuple[Path, ...] = ()
+    """Absolute wheel and sdist paths from the ``files`` key.
+
+    In precedence order, each with its directory resolved and its filename
+    as written. Empty when the key was not configured.
+    """
+    files_first: bool = True
+    """Whether local files are collected before repository releases.
+
+    False only when both keys are present and ``repositories`` is written
+    first in the YAML: duplicate filenames resolve first-occurrence-wins, so
+    this is the user's precedence choice.
+    """
     templates: Path | None = None
     title: str = "Package index"
     url: str | None = None
@@ -320,6 +336,105 @@ def _exclude(path: Path, raw: Any) -> dict[str, tuple[str, ...]]:
     return exclude
 
 
+_PACKAGE_SUFFIXES = (".whl", ".tar.gz")
+
+
+def _is_package(candidate: Path) -> bool:
+    """Return True for a regular file named like a wheel or sdist."""
+    return candidate.name.endswith(_PACKAGE_SUFFIXES) and candidate.is_file()
+
+
+def _absolute(base: Path, entry: str) -> Path:
+    """Join ``entry`` to ``base``, resolving everything but the leaf name.
+
+    The directory is resolved so that ``..`` and symlinked directories name
+    the file actually reached, and one file has one path however it was
+    spelled. The leaf is not: a symlinked package must keep the link's own
+    name, because the filename is what the index publishes.
+    """
+    joined = base / entry
+    return joined.parent.resolve() / joined.name
+
+
+def _posix(candidate: Path) -> str:
+    """Sort key giving the same order on every platform."""
+    return candidate.as_posix()
+
+
+def _entry_files(path: Path, base: Path, entry: str) -> list[Path]:
+    """Return the sorted package paths one ``files`` entry stands for."""
+    if is_pattern(entry):
+        found = sorted(
+            (
+                candidate
+                for match in glob.glob(entry, root_dir=base, recursive=True)
+                if _is_package(candidate := _absolute(base, match))
+            ),
+            key=_posix,
+        )
+        if not found:
+            raise ConfigError(
+                f"{path}: files entry {entry!r} matched no wheels or sdists"
+            )
+        return found
+    target = _absolute(base, entry)
+    if target.is_dir():
+        found = sorted(
+            (
+                candidate
+                # resolved in full: the directory itself may be a link or ".."
+                for candidate in target.resolve().iterdir()
+                if not candidate.name.startswith(".") and _is_package(candidate)
+            ),
+            key=_posix,
+        )
+        if not found:
+            raise ConfigError(
+                f"{path}: files entry {entry!r} contains no wheels or sdists"
+            )
+        return found
+    if target.is_file():
+        if not _is_package(target):
+            raise ConfigError(
+                f"{path}: files entry {entry!r} is not a wheel (.whl) "
+                "or sdist (.tar.gz)"
+            )
+        return [target]
+    raise ConfigError(f"{path}: files entry {entry!r} not found: {target}")
+
+
+def _files(path: Path, raw: Any) -> tuple[Path, ...]:
+    """Resolve the ``files`` key to absolute package paths.
+
+    An entry with an ``fnmatch`` metacharacter is a glob (``**`` recurses);
+    any other is a literal file or a directory scanned non-recursively. Each
+    entry's matches are sorted, entries keep their order, and a path reached
+    twice keeps its first position.
+
+    Hidden files (names starting with ``.``) are never picked up from a
+    directory or a glob. One named literally is returned like any other; it
+    is warned about and skipped at collection.
+    """
+    if not isinstance(raw, list) or not raw:
+        raise ConfigError(f"{path}: 'files' must be a non-empty list of paths")
+    base = path.parent.resolve()
+    resolved: dict[Path, None] = {}
+    for entry in raw:
+        if not isinstance(entry, str):
+            raise ConfigError(f"{path}: 'files' entries must be strings, got {entry!r}")
+        if not entry.strip():
+            raise ConfigError(f"{path}: 'files' entries must not be empty")
+        try:
+            found = _entry_files(path, base, entry)
+        except OSError as error:
+            raise ConfigError(
+                f"{path}: cannot read files entry {entry!r}: {error}"
+            ) from error
+        for candidate in found:
+            resolved.setdefault(candidate)
+    return tuple(resolved)
+
+
 def load(path: Path) -> Config:
     """Parse and validate the YAML config file at ``path``."""
     try:
@@ -344,6 +459,15 @@ def load(path: Path) -> Config:
         if len({r.casefold() for r in raw_repositories}) != len(raw_repositories):
             raise ConfigError(f"{path}: 'repositories' contains duplicates")
         repositories = raw_repositories
+    files: tuple[Path, ...] = ()
+    if (raw_files := raw.get("files")) is not None:
+        files = _files(path, raw_files)
+    # YAML mapping order is the user's precedence choice between the two
+    # sources; safe_load preserves it
+    order = list(raw)
+    files_first = not (files and repositories) or (
+        order.index("files") < order.index("repositories")
+    )
     exclude_repositories: list[Any] = []
     if (raw_exclude := raw.get("exclude_repositories")) is not None:
         if not isinstance(raw_exclude, list):
@@ -457,6 +581,8 @@ def load(path: Path) -> Config:
     )
     return Config(
         repositories=tuple(repositories),
+        files=files,
+        files_first=files_first,
         templates=templates,
         title=title,
         url=url,

@@ -84,8 +84,16 @@ sails past both mypy and pyright — see `Type-check it`_ below.
 :class:`~ghr_pypi.targets.SiteContext` also carries ``projects``, ``title``, ``index_url``,
 ``assets`` and ``formats``, so a target can vary what it emits with what was built — the
 built-in ``cloudflare`` target only writes its ``/files/*`` rules when ``site.assets`` is
-``"mirror"``. Treat ``projects`` as read-only; a target that edited it would change what
+``"mirror"`` or the build indexed local :ref:`config-files`
+(``ghr_pypi.index.has_local_files(site.projects)``). Treat ``projects`` as read-only; a
+target that edited it would change what
 every later reader sees, including an index that is already on disk.
+
+A target that sets ``supports_redirect = True`` must protect ``/files/`` as well as
+``/_assets/``. Under ``assets: redirect`` the site can contain private packages there — local
+:ref:`config-files` are copied into the site rather than redirected, and an output directory
+kept between builds is never pruned — so a target that gates only ``/_assets/`` would serve
+them openly.
 
 Register it
 ===========

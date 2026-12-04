@@ -1,20 +1,24 @@
-"""Build a PEP 503 "simple" package index from GitHub release assets.
+"""Build a PEP 503 "simple" package index from GitHub release assets and local files.
 
 Lists every release in a GitHub repository, collects the ``.whl`` and
-``.tar.gz`` assets, and writes a static PyPI-compatible index that GitHub
-Pages can serve. Links point at the release assets' download URLs and, when a
-hash is available, carry ``#sha256=`` fragments so pip verifies the download.
+``.tar.gz`` assets — together with any configured local files — and writes a
+static PyPI-compatible index that GitHub Pages can serve. Links point at the
+release assets' download URLs and, when a hash is available, carry
+``#sha256=`` fragments so pip verifies the download. Local files are copied
+into the site and linked relatively.
 """
 
 import hashlib
 import json
 import re
+import shutil
 import sys
 import tempfile
 import urllib.error
 import urllib.request
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -45,7 +49,9 @@ class FileEntry(TypedDict):
     sidecar's asset API endpoint, empty when the release has none; internal,
     not emitted. ``source_repo`` is the OWNER/NAME the entry came from, for
     diagnostics; not emitted. ``yanked`` is the PEP 592 status: False when not
-    yanked, else True or the reason.
+    yanked, else True or the reason. ``local_path`` is the absolute source path
+    of a file indexed from the ``files`` configuration key, empty for a GitHub
+    asset; internal, not emitted.
     """
 
     filename: str
@@ -58,9 +64,28 @@ class FileEntry(TypedDict):
     metadata_api_url: str
     source_repo: str
     yanked: str | bool
+    local_path: str
 
 
 Projects = dict[str, list[FileEntry]]
+
+
+def is_local(entry: FileEntry) -> bool:
+    """Return True when ``entry`` came from the ``files`` key, not a release.
+
+    Read with ``.get``: entries built by hand — in tests, or by a plugin
+    written before the field existed — do not carry the key.
+    """
+    return bool(entry.get("local_path"))
+
+
+def has_local_files(projects: Projects) -> bool:
+    """Return True when any indexed file was copied into ``files/`` locally.
+
+    Targets use it: outside mirror mode, ``files/`` is written to exactly when
+    this is true (an output directory kept from an earlier run may hold more).
+    """
+    return any(is_local(entry) for files in projects.values() for entry in files)
 
 
 def build_env(templates_dir: Path | None = None) -> Environment:
@@ -201,6 +226,11 @@ def _unsafe_name(name: str) -> bool:
     return "/" in name or "\\" in name or ":" in name or name.startswith(".")
 
 
+# What a wheel or sdist filename can be built from: a normalized name, a
+# PEP 440 version (``+`` for a local version) and wheel tags.
+_PACKAGE_FILENAME = re.compile(r"[A-Za-z0-9._+-]+")
+
+
 def _sha256_digest(asset: dict[str, Any]) -> str | None:
     """Return the asset's sha256 from its API digest, or None."""
     digest = asset.get("digest")
@@ -216,6 +246,9 @@ def collect_projects(
     defer_hash: bool = False,
     metadata: bool = True,
     filters: Filters = NO_FILTERS,
+    *,
+    files: Sequence[Path] = (),
+    files_first: bool = True,
 ) -> Projects:
     """Map normalized project names to their release files.
 
@@ -242,9 +275,17 @@ def collect_projects(
     files are dropped before anything else looks at them (so they never claim
     a filename slot a later copy could fill), and yanked files are indexed
     normally with their PEP 592 reason on ``yanked``.
+
+    ``files`` are local wheels and sdists (see :func:`is_local`). They share
+    the duplicate-filename bookkeeping with the releases and are collected
+    before them when ``files_first``, after them otherwise — so that flag
+    decides which copy of a duplicated filename wins. They are always hashed
+    from disk; ``missing_digest`` and ``defer_hash`` do not apply to them.
     """
     projects: Projects = {}
     seen: set[str] = set()
+    if files_first:
+        _collect_local(files, projects, seen, filters)
     for release in releases:
         if release.get("draft"):
             continue
@@ -310,11 +351,142 @@ def collect_projects(
                     "metadata_api_url": metadata_api_url,
                     "source_repo": source_repo,
                     "yanked": filters.yank_reason(project, version),
+                    "local_path": "",
                 }
             )
-    for files in projects.values():
-        files.sort(key=_file_sort_key)
+    if not files_first:
+        _collect_local(files, projects, seen, filters)
+    for entries in projects.values():
+        entries.sort(key=_file_sort_key)
     return dict(sorted(projects.items()))
+
+
+class LocalFileError(RuntimeError):
+    """Raised when a file from the ``files`` key cannot be read.
+
+    Covers a path that vanished or became unreadable between being listed and
+    being hashed. Deliberately not an :class:`OSError`, so a caller can tell
+    it from a network failure — ``TimeoutError`` and ``ConnectionResetError``
+    are both ``OSError`` — raised while hashing a release asset.
+    """
+
+
+def _collect_local(
+    files: Sequence[Path], projects: Projects, seen: set[str], filters: Filters
+) -> None:
+    """Add each local wheel or sdist in ``files`` to ``projects``.
+
+    Applies the same rules, in the same order, as the release loop in
+    :func:`collect_projects`: unsafe names warn and skip, exclusion comes
+    before the duplicate bookkeeping, first occurrence wins. One rule is
+    stricter here: a name outside the package filename character set, or with
+    no project name, also warns and skips. A file that cannot be read raises
+    :class:`LocalFileError`.
+    """
+    for path in files:
+        name = path.name
+        if _unsafe_name(name):
+            print(f"warning: skipping file with unsafe name {name!r}", file=sys.stderr)
+            continue
+        project = project_name_from_filename(name)
+        if project is None:
+            continue
+        # GitHub sanitises asset names; a directory does not. The name becomes
+        # a URL and the project a directory, so "#", "?" or a space would
+        # break the link, and an empty project's page is the root index itself.
+        if not _PACKAGE_FILENAME.fullmatch(name):
+            print(
+                f"warning: skipping file {name!r}: package filenames may contain "
+                "only letters, digits, '.', '_', '+' and '-'",
+                file=sys.stderr,
+            )
+            continue
+        if not project:
+            print(
+                f"warning: skipping file {name!r}: it has no project name",
+                file=sys.stderr,
+            )
+            continue
+        version = version_from_filename(name)
+        if filters.is_excluded(project, version):
+            continue
+        if name in seen:
+            print(f"warning: duplicate asset {name} ignored ({path})", file=sys.stderr)
+            continue
+        seen.add(name)
+        try:
+            stat = path.stat()
+            sha256 = _hash_file(path)
+        except OSError as error:
+            raise LocalFileError(f"{path}: {error}") from error
+        normalized = normalize(project)
+        projects.setdefault(normalized, []).append(
+            {
+                "filename": name,
+                "url": f"../../files/{normalized}/{name}",
+                "sha256": sha256,
+                "size": stat.st_size,
+                # the only timestamp a bare file has; omitting it would make
+                # uv's exclude-newer drop the file entirely
+                "upload_time": datetime.fromtimestamp(stat.st_mtime, tz=UTC).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+                "api_url": "",
+                "core_metadata": False,
+                "metadata_api_url": "",
+                "source_repo": "",
+                "yanked": filters.yank_reason(project, version),
+                "local_path": str(path),
+            }
+        )
+
+
+def copy_local_files(projects: Projects, out_dir: Path) -> None:
+    """Copy every local entry into ``out_dir/files/<project>/``.
+
+    Local files have no URL of their own, so they are served from the site
+    under every ``assets`` mode. A destination already holding the same bytes
+    is reused; otherwise the copy is staged in a ``.part`` file so a failure
+    never leaves a truncated package where the index points. The staged copy
+    is hashed and must match the hash recorded at collection, otherwise an
+    :class:`OSError` is raised and nothing is installed.
+
+    Replacing a destination that holds *different* bytes warns. Local files
+    are served with a year-long immutable cache policy, so a package rebuilt
+    under the same filename leaves clients and proxies holding the old bytes,
+    which then fail the new hash; the fix is a version bump, not a rebuild.
+    """
+    for project, files in projects.items():
+        project_dir = out_dir / "files" / project
+        for entry in files:
+            if not is_local(entry):
+                continue
+            dest = project_dir / entry["filename"]
+            replacing = dest.is_file()
+            if replacing and _hash_file(dest) == entry["sha256"]:
+                continue
+            project_dir.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(dest.name + ".part")
+            try:
+                shutil.copyfile(entry["local_path"], tmp)
+                # the index already advertises the hash taken at collection, so
+                # a file rewritten since must fail the build, not a later
+                # ``pip install``
+                if _hash_file(tmp) != entry["sha256"]:
+                    raise OSError(
+                        f"{entry['local_path']} changed while it was being indexed"
+                    )
+                tmp.replace(dest)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+            if replacing:
+                print(
+                    f"warning: files/{project}/{entry['filename']} replaced with "
+                    "different content; caches holding the old file will fail "
+                    "hash verification — bump the version instead of rebuilding it",
+                    file=sys.stderr,
+                )
 
 
 def _file_sort_key(file: FileEntry) -> tuple[int, Version | None, str]:
@@ -382,6 +554,8 @@ def redirect_urls(projects: Projects) -> None:
     """
     for files in projects.values():
         for entry in files:
+            if is_local(entry):
+                continue  # served from files/, never from GitHub
             if not entry["api_url"]:
                 raise RedirectError(
                     f"{entry['filename']} has no asset API URL; "
@@ -405,6 +579,8 @@ def write_manifest(projects: Projects, out_dir: Path) -> Path:
     assets: dict[str, dict[str, Any]] = {}
     for files in projects.values():
         for entry in files:
+            if is_local(entry):
+                continue  # served from files/, never from GitHub
             record: dict[str, Any] = {
                 "repo": entry["source_repo"],
                 "filename": entry["filename"],
@@ -458,6 +634,8 @@ def mirror_files(
     for project, files in projects.items():
         project_dir = out_dir / "files" / project
         for entry in files:
+            if is_local(entry):
+                continue  # served from files/, never from GitHub
             relative_url = f"../../files/{project}/{entry['filename']}"
             dest = project_dir / entry["filename"]
             if (
@@ -547,17 +725,22 @@ def metadata_path(wheel: Path) -> Path:
     return wheel.with_name(wheel.name + ".metadata")
 
 
-def extract_metadata(projects: Projects, out_dir: Path) -> None:
-    """Extract PEP 658 core metadata from mirrored wheels.
+def extract_metadata(
+    projects: Projects, out_dir: Path, *, local_only: bool = False
+) -> None:
+    """Extract PEP 658 core metadata from wheels under ``files/``, mirrored and local.
 
     Reads ``*.dist-info/METADATA`` from each mirrored ``.whl``, writes it
     beside the wheel as ``<filename>.metadata``, and records its sha256 on
     the entry. Extraction failures warn and leave the entry without
-    metadata.
+    metadata. With ``local_only`` only entries from the ``files`` key are
+    read — the modes other than mirror have nothing else in ``files/``.
     """
     for project, files in projects.items():
         for entry in files:
-            if not entry["filename"].endswith(".whl"):
+            if not entry["filename"].endswith(".whl") or (
+                local_only and not is_local(entry)
+            ):
                 continue
             wheel = out_dir / "files" / project / entry["filename"]
             try:
@@ -594,7 +777,11 @@ def extract_missing_metadata(
     """
     for files in projects.values():
         for entry in files:
-            if not entry["filename"].endswith(".whl") or entry["metadata_api_url"]:
+            if (
+                is_local(entry)
+                or not entry["filename"].endswith(".whl")
+                or entry["metadata_api_url"]
+            ):
                 continue
             if not entry["api_url"]:
                 raise RedirectError(
@@ -653,7 +840,7 @@ def metadata_coverage(projects: Projects) -> dict[str, tuple[int, int]]:
     coverage: dict[str, tuple[int, int]] = {}
     for files in projects.values():
         for entry in files:
-            if not entry["filename"].endswith(".whl"):
+            if is_local(entry) or not entry["filename"].endswith(".whl"):
                 continue
             missing, total = coverage.get(entry["source_repo"], (0, 0))
             coverage[entry["source_repo"]] = (

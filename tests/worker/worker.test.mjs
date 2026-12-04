@@ -710,3 +710,50 @@ test("github: downloads are never cached across requests either", async (t) => {
   await worker.fetch(tokenAuth(WHEEL), makeGithubEnv());
   assert.equal(stubs.upstreamCalls(), 2);
 });
+
+// --- local files under /files/ --------------------------------------------
+
+test("a local file under /files/ is immutable and private", async (t) => {
+  installStubs(t);
+  const response = await worker.fetch(
+    auth("/files/loc/loc-1.0-py3-none-any.whl"),
+    makeEnv(),
+  );
+  assert.equal(response.status, 200);
+  assert.equal(
+    response.headers.get("Cache-Control"),
+    "private, max-age=31536000, immutable",
+  );
+  // a wheel is not a sidecar: it keeps whatever type Pages served
+  assert.notEqual(response.headers.get("Content-Type"), "application/octet-stream");
+});
+
+test("a local sidecar under /files/ is typed so a resolver can read it", async (t) => {
+  installStubs(t);
+  const response = await worker.fetch(
+    auth("/files/loc/loc-1.0-py3-none-any.whl.metadata"),
+    makeEnv(),
+  );
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("Content-Type"), "application/octet-stream");
+  assert.match(response.headers.get("Cache-Control") || "", /private.*immutable/);
+});
+
+test("a local file is refused without credentials and never reaches GitHub", async (t) => {
+  const stubs = installStubs(t);
+  const response = await worker.fetch(get("/files/loc/loc-1.0-py3-none-any.whl"), makeEnv());
+  assert.equal(response.status, 401);
+  assert.equal(stubs.upstreamCalls(), 0);
+});
+
+test("github: a local file sits behind the gate", async (t) => {
+  const file = "/files/loc/loc-1.0-py3-none-any.whl";
+  const ok = githubStubs(t);
+  const served = await worker.fetch(tokenAuth(file), makeGithubEnv());
+  assert.equal(served.status, 200);
+  assert.equal(await served.text(), "STATIC");
+  assert.equal(ok.requests[0].url, GATE_URL);
+  const refused = githubStubs(t, { gate: 404 });
+  assert.equal((await worker.fetch(tokenAuth(file), makeGithubEnv())).status, 401);
+  assert.ok(refused.upstreamCalls() >= 1);
+});

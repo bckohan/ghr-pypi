@@ -3,6 +3,27 @@
 Changelog
 =========
 
+2026.12.04
+----------
+
+* New ``files`` configuration key: index wheels and sdists from local
+  directories, files and globs, alone or alongside ``repositories``. Local
+  files are always copied into ``<out>/files/``; a files-only build needs no
+  token. Duplicate filenames between the two sources resolve by the order of
+  the keys in the config file.
+* The ``nginx`` target gates ``/files/`` with ``auth_basic`` in every
+  ``assets: redirect`` build, whether or not it indexed local files, because
+  the output directory is never pruned; the ``cloudflare`` target writes its
+  ``/files/*`` cache rules whenever local files are indexed. Authors of
+  third-party targets that set ``supports_redirect`` must now protect
+  ``/files/`` as well as ``/_assets/``: under ``assets: redirect`` the site can
+  hold private packages there, and a target that gates only ``/_assets/``
+  would serve them openly.
+* ``FileEntry`` gained a ``local_path`` key, and ``site.projects`` can now
+  contain entries with an empty ``api_url`` and ``source_repo`` — the ones
+  indexed from ``files``. A third-party redirect target must skip them
+  (``index.is_local``) rather than pass them to ``index.asset_id``.
+
 2026.11.22
 ----------
 

@@ -44,7 +44,7 @@ import pytest
 
 from ghr_pypi import index
 from ghr_pypi.targets import get_target
-from tests.test_targets import context, redirect_projects
+from tests.test_targets import context, redirect_projects, with_local
 
 # Module-level rather than a decorator per test: a decorator can be left off a
 # test added later, and that test would then error on a machine without nginx
@@ -75,6 +75,11 @@ WHEEL = "/_assets/12345/pkg-1.0-py3-none-any.whl"
 # extract` (the default) wrote one into the site as an ordinary static file.
 EXTRACTED = "/_assets/12348/other-2.0-py3-none-any.whl.metadata"
 SIDECAR = b"Metadata-Version: 2.1\nName: other\nVersion: 2.0\n"
+
+# From with_local(): a wheel indexed from the `files` key, which the build
+# copies into the site as an ordinary static file outside /_assets/.
+LOCAL = "/files/loc/loc-1.0-py3-none-any.whl"
+LOCAL_BYTES = b"a private wheel"
 
 
 def projects_with_an_extracted_sidecar():
@@ -213,10 +218,38 @@ def fetch(live: Live, path: str, *, credentials=PASSWORD) -> Response:
 @pytest.fixture
 def live(tmp_path):
     """Generate the config, point it at a stub upstream, and run nginx."""
-    site = context(
-        tmp_path, assets="redirect", projects=projects_with_an_extracted_sidecar()
-    )
+    yield from _live(tmp_path, projects_with_an_extracted_sidecar())
+
+
+@pytest.fixture
+def live_with_local(tmp_path):
+    """``live``, for an index that also holds a file from the ``files`` key."""
+    yield from _live(tmp_path, with_local(projects_with_an_extracted_sidecar()))
+
+
+@pytest.fixture
+def live_with_a_leftover_file(tmp_path):
+    """``live``, over an output directory an earlier build left a package in.
+
+    The projects hold NO local entry: the file under ``files/`` is what a
+    previous build — one with a ``files`` key, or a mirror — wrote there, and
+    nothing prunes it.
+    """
+    projects = projects_with_an_extracted_sidecar()
+    assert not index.has_local_files(projects)
+    yield from _live(tmp_path, projects, leftover=True)
+
+
+def _live(tmp_path, projects, *, leftover=False):
+    site = context(tmp_path, assets="redirect", projects=projects)
     get_target("nginx").emit(site)
+
+    # what `copy_local_files` leaves in the site tree — this build's, or with
+    # `leftover` an earlier one's
+    if leftover or index.has_local_files(projects):
+        local = site.out_dir / LOCAL.lstrip("/")
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_bytes(LOCAL_BYTES)
 
     # what `missing_metadata: extract` leaves in the site tree
     sidecar = site.out_dir / EXTRACTED.lstrip("/")
@@ -463,3 +496,50 @@ def test_the_token_never_reaches_the_client(live):
     # and it did reach the upstream on the paths that proxy, so the assertions
     # above are about a token that exists
     assert {request.authorization for request in live.seen} == {f"Bearer {TOKEN}"}
+
+
+def test_a_local_file_is_served_from_disk_behind_auth_basic(live_with_local):
+    # A file from the `files` key is copied into the site under /files/, where
+    # the /_assets/ gate never sees it. It ends in .whl, so the hostile
+    # neighbour in the fixture's server block matches it too: without `^~` on
+    # the /files/ location that empty block would serve it to anyone.
+    refused = fetch(live_with_local, LOCAL, credentials=None)
+    assert refused.status == 401, refused
+    assert LOCAL_BYTES not in refused.body
+
+    wrong = fetch(live_with_local, LOCAL, credentials=("user", "not-pw"))
+    assert wrong.status == 401, wrong
+
+    served = fetch(live_with_local, LOCAL)
+    assert served.status == 200, served
+    assert served.body == LOCAL_BYTES
+
+    # a path with no file behind it is a 404, not a fall-through to anything
+    assert fetch(live_with_local, "/files/loc/nope.whl").status == 404
+    # never proxied: there is no GitHub asset behind a local file
+    assert live_with_local.seen == []
+    # ...and the redirector beside it still works
+    assert fetch(live_with_local, WHEEL).status == 302
+
+
+def test_a_file_left_under_files_by_an_earlier_build_is_gated(
+    live_with_a_leftover_file,
+):
+    # This build indexed no local file, but its output directory still holds a
+    # package under /files/ from a build that did (or from a mirror). The gate
+    # is emitted for every redirect build precisely so that file does not
+    # become public the moment the `files` key is dropped from the config.
+    live = live_with_a_leftover_file
+    refused = fetch(live, LOCAL, credentials=None)
+    assert refused.status == 401, refused
+    assert LOCAL_BYTES not in refused.body
+
+    wrong = fetch(live, LOCAL, credentials=("user", "not-pw"))
+    assert wrong.status == 401, wrong
+    assert LOCAL_BYTES not in wrong.body
+
+    # gated, not removed: the credentials still reach it
+    served = fetch(live, LOCAL)
+    assert served.status == 200, served
+    assert served.body == LOCAL_BYTES
+    assert live.seen == []

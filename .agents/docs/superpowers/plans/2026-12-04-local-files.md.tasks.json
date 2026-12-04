@@ -1,0 +1,59 @@
+{
+  "planPath": ".agents/docs/superpowers/plans/2026-12-04-local-files.md",
+  "tasks": [
+    {
+      "id": 0,
+      "subject": "Task 1: files config key",
+      "status": "completed",
+      "description": "**Goal:** config.load accepts 'files', resolves it to package paths, and records key order.\n\n**Verify:** just test tests/test_config.py && just check-types\n\n```json:metadata\n{\"files\": [\"src/ghr_pypi/config.py\", \"tests/test_config.py\"], \"verifyCommand\": \"just test tests/test_config.py && just check-types\", \"acceptanceCriteria\": [\"directory, file and glob entries resolve relative to the config file\", \"all six validation errors raise ConfigError with the spec wording\", \"same path reached twice kept once, entry order preserved\", \"files_first False only when both keys present and repositories first\"]}\n```"
+    },
+    {
+      "id": 1,
+      "subject": "Task 2: collect, copy and skip local files in index.py",
+      "status": "completed",
+      "blockedBy": [
+        0
+      ],
+      "description": "**Goal:** local paths become FileEntry records, are copied into the site, and are ignored by every GitHub-only step.\n\n**Verify:** just test tests/test_index.py && just check-types\n\n```json:metadata\n{\"files\": [\"src/ghr_pypi/index.py\", \"tests/test_index.py\"], \"verifyCommand\": \"just test tests/test_index.py && just check-types\", \"acceptanceCriteria\": [\"collect_projects(files=, files_first=) yields local entries with sha256, size, mtime upload_time, relative url, local_path\", \"duplicates resolve by files_first with the warning\", \"exclude and yanked apply to local files\", \"copy_local_files copies, reuses identical, replaces stale\", \"mirror_files, redirect_urls, write_manifest, extract_missing_metadata, metadata_coverage skip local entries\", \"extract_metadata(local_only=True) touches only local wheels\"]}\n```"
+    },
+    {
+      "id": 2,
+      "subject": "Task 3: CLI wiring",
+      "status": "completed",
+      "blockedBy": [
+        1
+      ],
+      "description": "**Goal:** ghr-pypi index --config builds from 'files', with or without repositories, and needs a token only for repositories.\n\n**Verify:** just test tests/test_cli.py && just check-types\n\n```json:metadata\n{\"files\": [\"src/ghr_pypi/cli.py\", \"tests/test_cli.py\"], \"verifyCommand\": \"just test tests/test_cli.py && just check-types\", \"acceptanceCriteria\": [\"files-only config builds with no token even with GITHUB_REPOSITORY set\", \"token still required whenever repositories are resolved\", \"local files copied and given sidecars under link, mirror and redirect\", \"key order in the config decides a duplicate\", \"empty-index message names 'files' when configured\"]}\n```"
+    },
+    {
+      "id": 3,
+      "subject": "Task 4: targets know /files/ exists outside mirror mode",
+      "status": "completed",
+      "blockedBy": [
+        1
+      ],
+      "description": "**Goal:** Cloudflare caches local files under link; nginx gates them under redirect and keeps them out of the asset map.\n\n**Verify:** just test tests/test_targets.py\n\n```json:metadata\n{\"files\": [\"src/ghr_pypi/targets/cloudflare.py\", \"src/ghr_pypi/targets/nginx.py\", \"src/ghr_pypi/targets/__init__.py\", \"tests/test_targets.py\"], \"verifyCommand\": \"just test tests/test_targets.py\", \"acceptanceCriteria\": [\"cloudflare _headers carries /files/* rules under link when a local entry exists\", \"nginx redirect snippet has a gated ^~ /files/ location only when a local entry exists\", \"nginx asset map skips local entries without raising\"]}\n```"
+    },
+    {
+      "id": 4,
+      "subject": "Task 5: Worker serves /files/ as immutable packages",
+      "status": "completed",
+      "blockedBy": [
+        1
+      ],
+      "description": "**Goal:** under assets: redirect on Cloudflare, local files are cached as packages and their sidecars are typed.\n\n**Verify:** just test-worker\n\n```json:metadata\n{\"files\": [\"src/ghr_pypi/targets/_worker.js\", \"tests/worker/worker.test.mjs\"], \"verifyCommand\": \"just test-worker\", \"acceptanceCriteria\": [\"/files/ 200s get private immutable cache\", \"/files/*.metadata is application/octet-stream\", \"/files/ stays behind auth in both modes\", \"worker coverage thresholds still met\"]}\n```"
+    },
+    {
+      "id": 5,
+      "subject": "Task 6: documentation and full gate",
+      "status": "completed",
+      "blockedBy": [
+        2,
+        3,
+        4
+      ],
+      "description": "**Goal:** 'files' is documented everywhere a reader would look, and the whole project gate passes.\n\n**Verify:** just check-all\n\n```json:metadata\n{\"files\": [\"doc/source/reference/configuration.rst\", \"doc/source/reference/cli.rst\", \"doc/source/reference/targets.rst\", \"doc/source/how-to/index-a-directory.rst\", \"doc/source/how-to/index.rst\", \"doc/source/how-to/private-packages-without-mirroring.rst\", \"doc/source/changelog.rst\", \"README.md\", \"AGENTS.md\"], \"verifyCommand\": \"just check-all\", \"acceptanceCriteria\": [\"configuration.rst has the files section, summary row, six errors verbatim, corrected key count, example\", \"cli.rst reflects conditional token, files-only rule, new messages\", \"targets.rst describes /files/ per target including the nginx gate\", \"auth: github limitation stated in the files section and the private-packages how-to\", \"just check-all exits 0\"]}\n```"
+    }
+  ],
+  "lastUpdated": "2026-12-04T18:46:14.206455+00:00"
+}

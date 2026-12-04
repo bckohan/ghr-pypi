@@ -1,7 +1,7 @@
 [project]
 name = "ghr-pypi"
 dynamic = ["version"]
-description = "Tools for creating Python package indexes from GitHub release assets."
+description = "Tools for creating Python package indexes from GitHub release assets and local files."
 requires-python = ">=3.11,<4.0"
 authors = [
   {name = "Brian Kohan", email = "bckohan@gmail.com"},

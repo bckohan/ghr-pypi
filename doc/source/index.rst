@@ -75,8 +75,8 @@ nothing dynamic; only *uploading* does, and uploading is exactly the part this p
 not do.
 
 So ``ghr-pypi`` writes the documents and stops. The output is a directory: HTML anchor lists,
-JSON payloads, and (under ``assets: mirror``) the files themselves. Any static host will serve
-it —
+JSON payloads, and (under ``assets: mirror``, and for any local ``files``) the files
+themselves. Any static host will serve it —
 GitHub Pages, a CDN, an S3 bucket, an nginx ``root``. Every response is cacheable, there is no
 origin process to compromise, no API token sits on the server, and the build is idempotent:
 re-running it produces the same site, and rolling back means redeploying a previous one.

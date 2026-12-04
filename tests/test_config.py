@@ -1,7 +1,10 @@
+import os
+import sys
 from pathlib import Path
 
 import pytest
 
+from ghr_pypi import config
 from ghr_pypi.config import Config, ConfigError, Filters, is_pattern, load
 
 
@@ -510,3 +513,231 @@ def test_missing_metadata_outside_redirect_mode_is_rejected(tmp_path, mode):
                 f"repositories: [a/b]\nassets: {mode}\nmissing_metadata: warn\n",
             )
         )
+
+
+def make_packages(directory: Path, *names: str) -> None:
+    """Create ``directory`` and a one-byte file in it for each of ``names``."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        (directory / name).write_bytes(b"x")
+
+
+def symlink(link: Path, target: Path) -> None:
+    """Make ``link`` point at ``target``, skipping the test where it cannot."""
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+
+
+def test_files_defaults_to_empty(tmp_path):
+    cfg = load(write(tmp_path, "repositories: [a/b]\n"))
+    assert cfg.files == ()
+    assert cfg.files_first is True
+
+
+def test_files_directory_is_scanned_flat_and_sorted(tmp_path):
+    make_packages(
+        tmp_path / "dist", "b-1.0.tar.gz", "a-1.0-py3-none-any.whl", "notes.txt"
+    )
+    make_packages(tmp_path / "dist" / "nested", "c-1.0-py3-none-any.whl")
+    cfg = load(write(tmp_path, "files: [./dist]\n"))
+    assert cfg.files == (
+        (tmp_path / "dist" / "a-1.0-py3-none-any.whl").resolve(),
+        (tmp_path / "dist" / "b-1.0.tar.gz").resolve(),
+    )
+
+
+def test_files_single_file(tmp_path):
+    make_packages(tmp_path / "extra", "a-1.0-py3-none-any.whl")
+    cfg = load(write(tmp_path, "files: [extra/a-1.0-py3-none-any.whl]\n"))
+    assert cfg.files == ((tmp_path / "extra" / "a-1.0-py3-none-any.whl").resolve(),)
+
+
+def test_files_glob_recurses_and_skips_non_packages(tmp_path):
+    make_packages(tmp_path / "wh" / "one", "a-1.0-py3-none-any.whl", "readme.md")
+    make_packages(tmp_path / "wh" / "two", "b-1.0.tar.gz")
+    (tmp_path / "wh" / "dir.whl").mkdir()  # a matched directory is not a package
+    cfg = load(write(tmp_path, 'files: ["wh/**/*"]\n'))
+    assert cfg.files == (
+        (tmp_path / "wh" / "one" / "a-1.0-py3-none-any.whl").resolve(),
+        (tmp_path / "wh" / "two" / "b-1.0.tar.gz").resolve(),
+    )
+
+
+def test_files_glob_matches_are_sorted_by_posix_path(tmp_path, monkeypatch):
+    # created last-first, and named so that sorting by filename alone would
+    # give a different order than sorting by full path
+    make_packages(tmp_path / "wh" / "two", "a-1.0.tar.gz")
+    make_packages(tmp_path / "wh" / "one" / "deep", "b-1.0.tar.gz")
+    make_packages(tmp_path / "wh" / "one", "z-1.0.tar.gz", "c-1.0.tar.gz")
+    real_glob = config.glob.glob
+
+    def unsorted_glob(*args, **kwargs):
+        # no filesystem promises an order; make sure this one is not sorted
+        return sorted(real_glob(*args, **kwargs), reverse=True)
+
+    monkeypatch.setattr(config.glob, "glob", unsorted_glob)
+    cfg = load(write(tmp_path, 'files: ["wh/**/*.tar.gz"]\n'))
+    root = (tmp_path / "wh").resolve()
+    assert cfg.files == (
+        root / "one" / "c-1.0.tar.gz",
+        root / "one" / "deep" / "b-1.0.tar.gz",
+        root / "one" / "z-1.0.tar.gz",
+        root / "two" / "a-1.0.tar.gz",
+    )
+
+
+def test_files_resolve_against_the_config_directory(tmp_path, monkeypatch):
+    make_packages(tmp_path / "cfg" / "dist", "a-1.0.tar.gz")
+    cfg_file = tmp_path / "cfg" / "index.yml"
+    cfg_file.write_text("files: [dist]\n")
+    monkeypatch.chdir(tmp_path)
+    assert load(cfg_file).files == (
+        (tmp_path / "cfg" / "dist" / "a-1.0.tar.gz").resolve(),
+    )
+
+
+def test_files_absolute_literal_entry(tmp_path):
+    make_packages(tmp_path / "elsewhere", "a-1.0.tar.gz")
+    (tmp_path / "cfg").mkdir()
+    package = (tmp_path / "elsewhere" / "a-1.0.tar.gz").resolve()
+    cfg = load(write(tmp_path / "cfg", f'files: ["{package.as_posix()}"]\n'))
+    assert cfg.files == (package,)
+
+
+def test_files_absolute_glob_entry(tmp_path):
+    make_packages(tmp_path / "elsewhere", "a-1.0.tar.gz")
+    (tmp_path / "cfg").mkdir()
+    elsewhere = (tmp_path / "elsewhere").resolve()
+    cfg = load(write(tmp_path / "cfg", f'files: ["{elsewhere.as_posix()}/*.tar.gz"]\n'))
+    assert cfg.files == (elsewhere / "a-1.0.tar.gz",)
+
+
+def test_files_dedupes_the_same_path_keeping_first_position(tmp_path):
+    make_packages(tmp_path / "dist", "a-1.0.tar.gz", "b-1.0.tar.gz")
+    cfg = load(write(tmp_path, 'files: [dist/b-1.0.tar.gz, dist, "dist/*.tar.gz"]\n'))
+    assert [path.name for path in cfg.files] == ["b-1.0.tar.gz", "a-1.0.tar.gz"]
+
+
+def test_files_same_name_in_two_directories_keeps_both_in_entry_order(tmp_path):
+    make_packages(tmp_path / "one", "a-1.0.tar.gz")
+    make_packages(tmp_path / "two", "a-1.0.tar.gz")
+    cfg = load(write(tmp_path, "files: [two, one]\n"))
+    assert cfg.files == (
+        (tmp_path / "two" / "a-1.0.tar.gz").resolve(),
+        (tmp_path / "one" / "a-1.0.tar.gz").resolve(),
+    )
+
+
+@pytest.mark.parametrize(
+    "text, message",
+    [
+        ("files: []\n", "'files' must be a non-empty list of paths"),
+        ("files: dist\n", "'files' must be a non-empty list of paths"),
+        ("files: [3]\n", "'files' entries must be strings, got 3"),
+        ('files: [""]\n', "'files' entries must not be empty"),
+        ('files: [" "]\n', "'files' entries must not be empty"),
+        ("files: [missing]\n", "files entry 'missing' not found"),
+        ("files: [notes.txt]\n", r"is not a wheel \(.whl\) or sdist \(.tar.gz\)"),
+        ("files: [empty]\n", "files entry 'empty' contains no wheels or sdists"),
+        ('files: ["empty/*"]\n', "matched no wheels or sdists"),
+    ],
+)
+def test_files_validation_errors(tmp_path, text, message):
+    (tmp_path / "empty").mkdir()
+    (tmp_path / "notes.txt").write_text("x")
+    with pytest.raises(ConfigError, match=message):
+        load(write(tmp_path, text))
+
+
+def test_files_directory_scan_skips_hidden_files(tmp_path):
+    make_packages(tmp_path / "dist", ".x-1.0.tar.gz")
+    with pytest.raises(
+        ConfigError, match="files entry 'dist' contains no wheels or sdists"
+    ):
+        load(write(tmp_path, "files: [dist]\n"))
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="needs POSIX permissions that the current user cannot bypass",
+)
+def test_files_unreadable_directory_is_a_config_error(tmp_path):
+    locked = tmp_path / "locked"
+    make_packages(locked, "a-1.0.tar.gz")
+    cfg_file = write(tmp_path, "files: [locked]\n")
+    locked.chmod(0o000)
+    try:
+        with pytest.raises(
+            ConfigError, match="cannot read files entry 'locked'"
+        ) as raised:
+            load(cfg_file)
+    finally:
+        locked.chmod(0o700)
+    assert isinstance(raised.value.__cause__, OSError)
+
+
+def test_files_null_is_the_same_as_omitted(tmp_path):
+    cfg = load(write(tmp_path, "files:\nrepositories: [a/b]\n"))
+    assert cfg.files == ()
+    assert cfg.files_first is True
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("files: [dist]\nrepositories: [a/b]\n", True),
+        ("repositories: [a/b]\nfiles: [dist]\n", False),
+        ("files: [dist]\n", True),
+        ("repositories: [a/b]\nfiles:\n", True),
+        ("repositories:\nfiles: [dist]\n", True),
+        ("repositories: [a/b]\ntitle: T\nfiles: [dist]\n", False),
+        ("files: [dist]\ntitle: T\nrepositories: [a/b]\n", True),
+    ],
+)
+def test_files_first_follows_key_order(tmp_path, text, expected):
+    make_packages(tmp_path / "dist", "a-1.0.tar.gz")
+    assert load(write(tmp_path, text)).files_first is expected
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["dist", '"dist/*.tar.gz"', "dist/b-2.0.tar.gz"],
+    ids=["dir", "glob", "file"],
+)
+def test_files_symlinked_package_keeps_the_link_name(tmp_path, entry):
+    # the filename is what the index publishes, so the leaf is not followed
+    make_packages(tmp_path / "real", "a-1.0.tar.gz")
+    (tmp_path / "dist").mkdir()
+    symlink(tmp_path / "dist" / "b-2.0.tar.gz", tmp_path / "real" / "a-1.0.tar.gz")
+    cfg = load(write(tmp_path, f"files: [{entry}]\n"))
+    assert cfg.files == ((tmp_path / "dist").resolve() / "b-2.0.tar.gz",)
+
+
+def test_files_symlinked_directory_dedupes_against_the_real_one(tmp_path):
+    make_packages(tmp_path / "real", "a-1.0.tar.gz", "b-1.0.tar.gz")
+    symlink(tmp_path / "link", tmp_path / "real")
+    cfg = load(write(tmp_path, "files: [link, real]\n"))
+    assert cfg.files == (
+        (tmp_path / "real").resolve() / "a-1.0.tar.gz",
+        (tmp_path / "real").resolve() / "b-1.0.tar.gz",
+    )
+
+
+def test_files_glob_through_a_symlinked_directory_names_the_matched_file(tmp_path):
+    # The returned file must be the one the operating system matched, and the
+    # two families disagree about which that is. POSIX follows the link first,
+    # so "link/.." is the parent of the link's target. Windows collapses ".."
+    # textually before it looks at the link, so "link/.." is the config
+    # directory itself.
+    make_packages(tmp_path / "real", "a-1.0.tar.gz")
+    (tmp_path / "real" / "sub").mkdir()
+    make_packages(tmp_path / "cfg", "decoy-1.0.tar.gz")
+    symlink(tmp_path / "cfg" / "link", tmp_path / "real" / "sub")
+    cfg = load(write(tmp_path / "cfg", 'files: ["link/../*.tar.gz"]\n'))
+    if sys.platform == "win32":
+        expected = (tmp_path / "cfg").resolve() / "decoy-1.0.tar.gz"
+    else:
+        expected = (tmp_path / "real").resolve() / "a-1.0.tar.gz"
+    assert cfg.files == (expected,)

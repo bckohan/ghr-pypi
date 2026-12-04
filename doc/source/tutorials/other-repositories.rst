@@ -146,7 +146,8 @@ The token bounds what the index can see
 ---------------------------------------
 
 ``${{ github.token }}`` is the workflow's own automatically provided token, and ``ghr-pypi
-index`` always requires a token — even for public repositories, because unauthenticated API
+index`` requires a token whenever it reads a repository — even a public one, because
+unauthenticated API
 requests are rate limited far too aggressively to build an index with. What that particular
 token *grants*, though, stops at the repository the workflow runs in. It reads the repositories
 listed above only because they are public, and anyone's token can read a public repository.

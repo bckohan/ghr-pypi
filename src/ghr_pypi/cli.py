@@ -1,7 +1,9 @@
 """Typer command line interface for ghr-pypi."""
 
+import http.client
 import os
 import re
+import ssl
 import urllib.error
 import zipfile
 from collections.abc import Iterable
@@ -26,6 +28,19 @@ from ghr_pypi.targets import SiteContext, available_targets, get_target
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
 
+# What a GitHub request can raise. urllib wraps a failure to *connect* in
+# URLError, but one that happens while the body is being read — a stalled or
+# reset download — arrives raw, and would otherwise reach the user as a
+# traceback. Deliberately not all of OSError: a full disk while mirroring is
+# not a network failure and must not be reported as one.
+_NETWORK_ERRORS = (
+    urllib.error.URLError,
+    TimeoutError,
+    ConnectionError,
+    ssl.SSLError,
+    http.client.HTTPException,
+)
+
 
 def _resolve_config(
     repos: list[str] | None,
@@ -44,6 +59,10 @@ def _resolve_config(
     whenever it is set, before any network request, so a broken environment
     fails fast rather than at whichever later point first reads it — even in
     the cases where nothing ends up reading it at all.
+
+    A config with ``files`` and no ``repositories`` is a files-only build: the
+    environment is not consulted for a repository, because GitHub Actions
+    always sets it and such a build would otherwise be impossible there.
     """
     env_repo = env_repo or None
     if env_repo is not None:
@@ -60,10 +79,10 @@ def _resolve_config(
             raise ConfigError("with --config, set 'target' in the config file")
         cfg = load(config_path)
         repositories = cfg.repositories
-        if not repositories:
+        if not repositories and not cfg.files:
             if env_repo is None:
                 raise ConfigError(
-                    f"{config_path} has no 'repositories' and "
+                    f"{config_path} has no 'repositories' or 'files' and "
                     "GITHUB_REPOSITORY is not set"
                 )
             repositories = (env_repo,)
@@ -209,7 +228,7 @@ def build_index(
         typer.Option(
             "--config",
             help=(
-                "YAML config aggregating multiple repositories "
+                "YAML config aggregating multiple repositories and local files "
                 "(list the repositories in it, not on the command line)"
             ),
         ),
@@ -222,7 +241,8 @@ def build_index(
         # the GITHUB_ prefix is reserved. The old name stays honored so a
         # workflow passing the built-in `github.token` keeps working.
         typer.Option(
-            envvar=["GHR_PYPI_TOKEN", "GITHUB_TOKEN"], help="GitHub API token"
+            envvar=["GHR_PYPI_TOKEN", "GITHUB_TOKEN"],
+            help="GitHub API token (not needed for a build from 'files' alone)",
         ),
     ] = None,
     mirror: Annotated[
@@ -251,10 +271,7 @@ def build_index(
         ),
     ] = Path("."),
 ) -> None:
-    """Build a PEP 503 package index from GitHub release assets."""
-    if not token:
-        typer.echo("error: provide --token or set GHR_PYPI_TOKEN", err=True)
-        raise typer.Exit(1)
+    """Build a PEP 503 package index from GitHub release assets and local files."""
     try:
         cfg = _resolve_config(
             repos,
@@ -266,6 +283,12 @@ def build_index(
     except ConfigError as error:
         typer.echo(f"error: {error}", err=True)
         raise typer.Exit(1) from error
+    if cfg.repositories and not token:
+        typer.echo("error: provide --token or set GHR_PYPI_TOKEN", err=True)
+        raise typer.Exit(1)
+    # a files-only build reaches nothing that reads it: every consumer below
+    # is skipped for local entries, and there are no others
+    token = token or ""
     # Resolve the target and claim its output directory before the first
     # network request. Both failures are knowable from the arguments alone, so
     # discovering either one after downloading every asset and writing the
@@ -337,7 +360,7 @@ def build_index(
     except ConfigError as error:
         typer.echo(f"error: {error}", err=True)
         raise typer.Exit(1) from error
-    except (urllib.error.URLError, index.PaginationError) as error:
+    except (*_NETWORK_ERRORS, index.PaginationError) as error:
         typer.echo(f"error: listing repositories failed: {error}", err=True)
         raise typer.Exit(1) from error
     releases = []
@@ -348,9 +371,21 @@ def build_index(
                 # fetched payloads are fresh json.load output; safe to tag in place
                 release["_source_repo"] = current
             releases.extend(fetched)
-    except (urllib.error.URLError, index.PaginationError) as error:
+    except (*_NETWORK_ERRORS, index.PaginationError) as error:
         typer.echo(f"error: GitHub API request for {current} failed: {error}", err=True)
         raise typer.Exit(1) from error
+    # A recursive glob beside the output directory matches the copies an
+    # earlier build wrote under files/. Indexed, they would shadow their own
+    # sources: a deleted package would live on and a rebuilt one stay stale.
+    # (out need not exist yet; resolve() does not require it to.)
+    site = out.resolve()
+    local_files = tuple(path for path in cfg.files if not path.is_relative_to(site))
+    if ignored := len(cfg.files) - len(local_files):
+        typer.echo(
+            f"warning: ignoring {ignored} file(s) under the output directory {out}; "
+            "they are copies written by an earlier build",
+            err=True,
+        )
     try:
         # pass via module attribute so tests can monkeypatch index.hash_url
         projects = index.collect_projects(
@@ -360,28 +395,57 @@ def build_index(
             defer_hash=cfg.assets == "mirror",
             metadata=cfg.metadata,
             filters=cfg.filters,
+            files=local_files,
+            files_first=cfg.files_first,
         )
-    except urllib.error.URLError as error:
+    except _NETWORK_ERRORS as error:
         typer.echo(f"error: downloading a release asset failed: {error}", err=True)
         raise typer.Exit(1) from error
+    except index.LocalFileError as error:
+        typer.echo(f"error: reading a local file failed: {error}", err=True)
+        raise typer.Exit(1) from error
     if not projects:
+        sources = []
+        if cfg.files:
+            sources.append("'files'")
+        if cfg.repositories:
+            sources.append(f"releases of {', '.join(cfg.repositories)}")
         typer.echo(
-            f"error: no package assets found in releases of "
-            f"{', '.join(cfg.repositories)}; refusing to build an empty index",
+            f"error: no package assets found in {' or in '.join(sources)}; "
+            "refusing to build an empty index",
             err=True,
         )
         raise typer.Exit(1)
+    try:
+        index.copy_local_files(projects, out)
+    except OSError as error:
+        typer.echo(f"error: copying a local file failed: {error}", err=True)
+        raise typer.Exit(1) from error
+    if cfg.metadata and cfg.assets != "mirror":
+        # mirror mode's own extraction below already covers files/; the other
+        # modes have nothing there but the local files just copied
+        try:
+            index.extract_metadata(projects, out, local_only=True)
+        except OSError as error:
+            typer.echo(
+                f"error: writing metadata for a local file failed: {error}", err=True
+            )
+            raise typer.Exit(1) from error
     if cfg.assets == "mirror":
         try:
             index.mirror_files(projects, out, token)
         except index.MirrorError as error:
             typer.echo(f"error: {error}", err=True)
             raise typer.Exit(1) from error
-        except urllib.error.URLError as error:
+        except _NETWORK_ERRORS as error:
             typer.echo(f"error: downloading a release asset failed: {error}", err=True)
             raise typer.Exit(1) from error
         if cfg.metadata:
-            index.extract_metadata(projects, out)
+            try:
+                index.extract_metadata(projects, out)
+            except OSError as error:
+                typer.echo(f"error: writing package metadata failed: {error}", err=True)
+                raise typer.Exit(1) from error
     elif cfg.assets == "redirect":
         try:
             # redirect_urls first: it rejects a malformed or missing api_url,
@@ -395,7 +459,7 @@ def build_index(
         except index.RedirectError as error:
             typer.echo(f"error: {error}", err=True)
             raise typer.Exit(1) from error
-        except urllib.error.URLError as error:
+        except _NETWORK_ERRORS as error:
             typer.echo(f"error: downloading a release asset failed: {error}", err=True)
             raise typer.Exit(1) from error
         if cfg.metadata and cfg.missing_metadata == "warn":

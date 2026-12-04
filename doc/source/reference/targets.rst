@@ -41,6 +41,17 @@ plain class in your own package satisfies it structurally. Everything below live
 
 .. autoclass:: ghr_pypi.index.FileEntry
 
+Not every entry is a GitHub release asset. One indexed from :ref:`config-files` is a real
+file the build has already copied to ``out_dir/files/<project>/<filename>``, and it has an
+empty ``api_url`` and an empty ``source_repo``. A target that derives anything from those
+fields — a redirect-capable target building its allow-list, above all — must skip such an
+entry rather than derive an asset id from it. Two helpers in ``ghr_pypi.index`` answer the
+question, and should be used instead of reading ``local_path`` directly:
+
+.. autofunction:: ghr_pypi.index.is_local
+
+.. autofunction:: ghr_pypi.index.has_local_files
+
 .. autofunction:: ghr_pypi.targets.get_target
 
 .. autofunction:: ghr_pypi.targets.available_targets
@@ -52,7 +63,7 @@ plain class in your own package satisfies it structurally. Everything below live
 
 An **optional** class attribute, not a member of the protocol. Set it to ``True`` to declare
 that this target installs something on the host capable of answering the ``_assets/`` paths
-:ref:`config-assets` ``redirect`` links to:
+:ref:`config-assets` ``redirect`` links to, and of protecting ``/files/``:
 
 .. code-block:: python
 
@@ -65,6 +76,11 @@ The command line reads it as ``getattr(target, "supports_redirect", False)`` and
 ``error: target '...' cannot serve 'assets: redirect'; targets that can: ...``, listing every
 registered target that does. A target that never sets the attribute is therefore never handed
 a mode it cannot serve, and never sees ``SiteContext.assets == "redirect"``.
+
+Declaring it also commits the target to protecting ``/files/``, not only ``/_assets/``. Under
+``assets: redirect`` the site can contain private packages there — local :ref:`config-files`
+are copied into the site rather than redirected, and an output directory kept between builds
+is never pruned — so a target that gates only ``/_assets/`` would serve them openly.
 
 Leaving it out of :class:`~ghr_pypi.targets.Target` is deliberate. A ``@runtime_checkable``
 protocol checks that every named attribute *exists*, so adding this one would make
@@ -160,16 +176,20 @@ Cloudflare Pages reads it from the deployed tree — this one *is* a published a
 consumed by the host itself.
 
 ``/simple/*`` is given a short ``max-age`` with ``must-revalidate``: the index changes on
-every release. Under ``assets: mirror`` two more rules are added — ``/files/*`` is
-``immutable`` with a one-year ``max-age``, because a mirrored file never changes under a
-given filename, and ``/files/*.metadata`` is pinned to ``application/octet-stream``, which
+every release. Under ``assets: mirror``, and under ``assets: link`` whenever the build
+indexed local :ref:`config-files`, two more rules are added — ``/files/*`` is
+``immutable`` with a one-year ``max-age``, because a mirrored or local file never changes
+under a given filename, and ``/files/*.metadata`` is pinned to ``application/octet-stream``,
+which
 Pages would otherwise guess wrong for an extension it does not know. The ``.metadata`` rule
 carries no ``Cache-Control`` of its own on purpose: Pages joins the headers of every matching
 rule, so it inherits immutability from ``/files/*`` above it, and a second copy could only
 drift out of step with the first.
 
-Under ``assets: link`` neither ``/files/`` rule is written, because there is no ``files/``
-directory to describe.
+Under ``assets: link`` with no local files neither ``/files/`` rule is written, because
+there is no ``files/`` directory to describe. Both rules state a ``public`` cache policy, and
+nothing in this shape authenticates anyone: local files are as public as the rest of the
+site.
 
 Under ``assets: redirect`` it writes the redirector **instead**, and **no** ``_headers`` file
 at all:
@@ -200,6 +220,21 @@ that must not be. The Worker sets the caching and the ``.metadata`` content type
 the responses it delegates to the assets binding, marking every delegated 200 ``private``.
 Non-200s are passed through untouched, so a delegated 404 or 304 carries no ``Cache-Control``
 at all — an immutable year on a miss would outlive the miss.
+
+Local :ref:`config-files` need nothing extra here. They are static files under ``/files/``,
+and every request reaches the Worker first, so they sit behind the same authentication as the
+index pages — the shared credentials under :ref:`config-auth` ``basic``, the gate repository
+check under ``github``, where there is no per-repository decision for a file that has no
+repository. The Worker serves a 200 under ``/files/`` with
+``private, max-age=31536000, immutable``, and a ``/files/`` path ending in ``.metadata`` as
+``application/octet-stream``. Local files never appear in ``_assets/manifest.json``.
+
+A build from ``files`` alone needs no GitHub token, but what this target generates does not
+change with it: under ``auth: basic``, ``SETUP.md`` still lists ``GHR_PYPI_TOKEN`` as one of
+three required secrets. The Worker reads that secret in one place only — when it forwards an
+``/_assets/`` download to GitHub — and an index with no release assets never gets that far,
+so for local files the token goes unused. ``GHR_PYPI_USER`` and ``GHR_PYPI_PASSWORD`` are
+checked on every request and are needed as written.
 
 ``nginx``
 ---------
@@ -234,8 +269,10 @@ The snippet stops there. It sets **no** caching directives — no ``expires``, n
 Under ``assets: redirect``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Everything above still applies — the site is still served from ``root`` — and two things are
-added. The redirector is stock nginx: ``map``, ``auth_basic``, ``try_files`` and
+Everything above still applies — the site is still served from ``root`` — and three things are
+added: the ``/_assets/`` gate, the allow-list, and the ``/files/`` gate for local
+:ref:`config-files`. The redirector is stock
+nginx: ``map``, ``auth_basic``, ``try_files`` and
 ``proxy_pass`` are all compiled in by default, so there is no njs, no ``auth_request``, and no
 module to install.
 
@@ -245,13 +282,37 @@ module to install.
    operator's token and proxies to GitHub's asset API. GitHub's 302 to a signed URL is
    returned to the client rather than followed, so no package bytes pass through the server.
 
+   Every ``assets: redirect`` build, whether or not it indexed local :ref:`config-files`, also
+   gains ``location ^~ /files/``, behind the same ``auth_basic`` realm and the same
+   ``auth_basic_user_file`` as ``/_assets/``, answering ``try_files $uri =404``. Local files
+   are copied into the site rather than redirected, so the ``/_assets/`` gate never sees
+   them, and the output directory is never pruned, so files left there by an earlier build
+   must stay private too; without this block a private package would be the one thing on the
+   server anyone could fetch. The block is written **only** under ``assets: redirect`` — under
+   ``assets: link`` and ``mirror`` the snippet has no ``auth_basic`` at all, so ``/files/`` is
+   as public as the ``server`` block it is included in makes it, local files and mirrored
+   ones alike.
+
+   A build from ``files`` alone needs no GitHub token, but the snippet is the same one: it
+   still carries the ``/_assets/`` location and its ``include`` of
+   ``/etc/nginx/ghr-pypi-token.conf``, and nginx refuses to start when that file is missing.
+   Local files never use the token, so for such an index the file only has to exist — an
+   empty one is enough. ``ghr-pypi-assets.conf`` is still written, with an empty map, and
+   still has to be included at ``http`` level.
+
+   The snippet ends with a note that both prefix gates match the normalized URI and so rely on
+   nginx's default ``merge_slashes on``: turned off, ``//files/...`` skips them. The same
+   note says the index pages are not behind ``auth_basic``, only the packages under
+   ``/_assets/`` and ``/files/``, and offers a stanza that gates ``/simple/`` too.
+
 ``<target-out>/ghr-pypi-assets.conf``
    The allow-list, as a generated ``map`` from published ``_assets/`` URI to GitHub asset API
    path. **Regenerated on every build, and nginx must be reloaded to see it** —
    ``nginx -s reload``. The map is compiled at configuration load, so a running server keeps
    serving the previous one. This is where the two redirectors differ: Cloudflare picks a new
    release up when the site is redeployed, whereas here the index page lists a package whose
-   downloads 404 until the reload.
+   downloads 404 until the reload. Local files never appear in the map: they are real files
+   under ``/files/``, served as soon as the site is copied over, with no reload.
 
 There are two files because ``map`` is valid only in ``http`` context and the rest of the
 snippet is ``server`` context — one file cannot be ``include``\ d at both. So

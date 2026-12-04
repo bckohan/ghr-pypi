@@ -15,7 +15,7 @@ tutorials, how-to guides, and the full configuration and CLI reference.
 
 <!-- docs-index-start -->
 
-**Tools for creating Python package indexes from GitHub release assets.** No
+**Tools for creating Python package indexes from GitHub release assets and local files.** No
 index server, nothing published to pypi.org — just static PEP 503 HTML and
 PEP 691 JSON, servable from GitHub Pages, a CDN or your own webserver, and
 rebuilt automatically on every release. Optional deployment targets write the
@@ -164,6 +164,27 @@ lack a digest:
 Duplicate filenames are resolved before the policy applies, so if the first
 repository's copy lacks a digest, a later copy's digest is not consulted.
 
+## Indexing local files
+
+The `files` key indexes wheels and sdists straight from disk — directories,
+single files or globs, resolved relative to the config file — alone or
+alongside `repositories`:
+
+```yaml
+files:
+  - ./dist                              # every wheel and sdist directly inside
+  - wheelhouse/**/*.whl                 # or a glob; `**` recurses
+```
+
+Local files are copied into `site/files/<project>/` and linked relatively,
+whatever `assets` says, and a build from `files` alone needs no token and
+makes no network request. When a local file and a release asset share a
+filename, whichever of `files` and `repositories` is written first in the
+config wins. The "How do I index a directory of files?" guide and the
+`files` entry of the configuration reference in the documentation have the
+rest: hidden files, filename rules, private indexes, and what a kept output
+directory does.
+
 ## JSON Simple API
 
 With `json` in `formats` (the default), the builder also writes a
@@ -290,8 +311,10 @@ target: cloudflare                      # with a config file it is a key
 | `nginx` | `./ghr-pypi.conf`, plus the allow-list | snippet to `include` in a `server` block — and, under `assets: redirect`, `./ghr-pypi-assets.conf` to `include` at `http` level |
 
 Under `assets: mirror` the `cloudflare` target adds two more rules: immutable
-caching for `/files/`, and a content type for the `.metadata` sidecars. In
-link mode there is no `files/` directory to describe, so neither is written.
+caching for `/files/`, and a content type for the `.metadata` sidecars. Link
+mode gets the same two rules whenever the build indexed local `files`, which
+are copied into `files/` under every mode; with none there is no `files/`
+directory to describe, so neither is written.
 Under `assets: redirect` it writes the redirector instead and **no**
 `_headers` at all — Cloudflare does not apply that file to a Worker's
 responses, and there every response is one. The `nginx` snippet sets `root`,
