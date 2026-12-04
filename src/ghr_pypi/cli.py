@@ -242,7 +242,8 @@ def _in_place_site_paths(cfg: Config, out: Path) -> dict[Path, str]:
         # not exist. Refused rather than corrected: the filename is part of
         # it, and the index must publish the name the user wrote or none.
         actual = _on_disk(root, relative, listings)
-        if actual != relative:
+        # by parts: Windows paths compare equal whatever their case
+        if actual.parts != relative.parts:
             # shown under the file's own spelling of the output directory, so
             # the two paths differ only where the mismatch is
             spelled = Path(*file.parts[: -len(relative.parts)]) / actual
