@@ -56,9 +56,9 @@ Summary
      - ``[]``
      - Subtracts from pattern expansions only; duplicates allowed
    * - :ref:`config-files`
-     - list of paths or globs
+     - list of paths, globs or mappings
      - *optional*
-     - Local wheels and sdists; always copied into ``<out>/files/``
+     - Local wheels and sdists; copied into ``<out>/files/`` unless marked ``in_place``
    * - :ref:`config-templates`
      - string (path)
      - none
@@ -221,12 +221,14 @@ once.
 ``files``
 ---------
 
-:Type: list of strings
+:Type: list of strings or mappings
 :Default: none — only release assets are indexed
-:Constraints: When present, must be a non-empty list of non-empty strings. Each entry is a
+:Constraints: When present, must be a non-empty list. Each entry is a non-empty string — a
               path or a glob, resolved relative to the **directory containing the config
-              file**. Every entry must yield at least one wheel (``.whl``) or sdist
-              (``.tar.gz``).
+              file** — or a mapping ``{path: <string>, in_place: <boolean>}`` whose ``path``
+              is such a string. Every entry must yield at least one wheel (``.whl``) or
+              sdist (``.tar.gz``). A file listed by an ``in_place`` entry may not also be
+              named literally by one that is not.
 
 Indexes wheels and sdists from the local filesystem — a ``dist/`` directory a workflow just
 built, a vendored wheelhouse — alone or alongside :ref:`config-repositories`. Writing the key
@@ -254,6 +256,11 @@ with no value (``files:``) is the same as omitting it. An entry containing ``*``
      - ./dist
      - ./extra/foo-1.0-py3-none-any.whl
      - wheelhouse/**/*.whl
+
+Each of those is copied into the site. An entry may instead be written as a mapping with
+``in_place: true``, for packages that already sit inside the output directory and should be
+linked where they are — see :ref:`config-files-in-place`. Everything from here to that section
+applies to both shapes, except where it speaks of the copy.
 
 An absolute path is used as given; ``~`` is not expanded. A path whose real name contains a
 glob character has to be escaped the way globs escape them — ``[[]`` for a literal ``[``.
@@ -283,17 +290,27 @@ or, when nothing precedes the version, with::
 
 A wheel or sdist produced by a build backend always qualifies.
 
-**Files under the output directory are ignored.** A recursive glob beside the output
-directory — ``**/*.whl`` next to the default ``--out _site`` — matches, from the second build
-on, the copies the first build wrote to ``_site/files/``. Indexing them would let the site
-shadow its own sources: a package deleted from the source would stay in the index, and a
-rebuilt one would be served stale. Every resolved path inside ``--out`` is therefore dropped
-before anything is collected, and one line reports how many::
+**Files under the output directory are ignored, unless the entry is in place.** A recursive
+glob beside the output directory — ``**/*.whl`` next to the default ``--out _site`` — matches,
+from the second build on, the copies the first build wrote to ``_site/files/``. Indexing them
+would let the site shadow its own sources: a package deleted from the source would stay in the
+index, and a rebuilt one would be served stale. Every resolved path inside ``--out`` that is
+to be *copied* is therefore dropped before anything is collected, and one line reports how
+many were under ``<out>/files/``::
 
    warning: ignoring 2 file(s) under the output directory _site; they are copies written by an earlier build
 
-``<out>`` is printed as it was given on the command line. If nothing else remains, the build
-ends with the empty-index error described in :ref:`cli`.
+A path to be copied from anywhere *else* inside ``--out`` is dropped as well — it is not a
+copy of anything, and copying it would be from the site into the site — and counted in a
+line of its own, which names the likelier intention::
+
+   warning: ignoring 2 file(s) under the output directory _site; to index files where they sit, list them with 'in_place: true'
+
+``<out>`` is printed as it was given on the command line, and one build can print both. If
+nothing else remains, the build ends with the empty-index error described in :ref:`cli`.
+Neither rule touches a file that an ``in_place: true`` entry lists, which is under the
+output directory by definition — including one the recursive glob reaches as well; see
+:ref:`config-files-in-place`.
 
 **Symlinks** are followed. A symlinked package file is indexed under the *link's* own name,
 not its target's, because the filename is what the index publishes. Every directory above
@@ -308,15 +325,20 @@ collected, naming the path that lost::
 
    warning: duplicate asset demo_lib-1.0.tar.gz ignored (/work/b/demo_lib-1.0.tar.gz)
 
-**Local files are always copied into the site**, at ``<out>/files/<project>/<filename>``, and
-linked relatively — whatever :ref:`config-assets` says. A file has no URL of its own to link
-to, so ``assets`` governs release assets only. Each file is hashed from disk when it is
+**Local files are served by the site itself** and linked relatively — whatever
+:ref:`config-assets` says. A file has no URL of its own to link to, so ``assets`` governs
+release assets only. Unless its entry says ``in_place: true``, a local file is **copied into
+the site**, at ``<out>/files/<project>/<filename>``. Each file is hashed from disk when it is
 collected, its ``upload-time`` is the file's modification time, and when
-:ref:`config-metadata` is enabled its :pep:`658` metadata is extracted beside the copy.
+:ref:`config-metadata` is enabled its :pep:`658` metadata is extracted beside the copy — or,
+for a file served in place, beside the file itself.
 :ref:`config-yanked` and :ref:`config-exclude` apply to local files exactly as to release
 assets, and :ref:`config-missing-digest` does not apply to them at all.
 
-A copy already in place with the same hash is reused. Otherwise the file is staged in a
+The rest of this passage, down to the files-only build, describes the copy; none of it
+happens for a file served in place.
+
+A copy already at its destination with the same hash is reused. Otherwise the file is staged in a
 ``.part`` file, re-hashed, and installed only if the copy matches the hash taken at
 collection — so a file rewritten while the build runs fails the build (see :ref:`cli`) rather
 than publishing a hash that a later ``pip install`` would reject.
@@ -324,8 +346,8 @@ than publishing a hash that a later ``pip install`` would reject.
 A destination that holds *different* bytes is replaced, and the build prints
 ``warning: files/<project>/<filename> replaced with different content; caches holding the old
 file will fail hash verification — bump the version instead of rebuilding it``. The
-``cloudflare`` target and its Worker serve local files with a long-lived, ``immutable`` cache
-policy, so a package rebuilt under the same filename fails hash verification for anyone
+``cloudflare`` target and its Worker serve copied local files with a long-lived, ``immutable``
+cache policy, so a package rebuilt under the same filename fails hash verification for anyone
 holding the old bytes. Bump the version instead.
 
 Files removed from the source are **not** pruned from ``<out>/files/``, and neither is
@@ -360,13 +382,180 @@ naming the path or URL that lost:
    it after reformatting.
 
 Local files are served by the site itself, so they are exactly as private as the host makes
-``/files/``. Under ``assets: link`` and ``assets: mirror`` no built-in target protects that
-path. Under ``assets: redirect`` both redirector targets put local files behind the same
-credentials as the release assets — see :ref:`targets`. Under :ref:`config-auth` ``github``
+``/files/`` — or, for files served in place, the directories they sit in. Under
+``assets: link`` and ``assets: mirror`` no built-in target protects either. Under
+``assets: redirect`` both redirector targets put local files behind the same
+credentials as the release assets — see :ref:`targets`, and
+:ref:`config-files-in-place` for what that protection does and does not cover for an
+in-place directory under ``nginx``. Under :ref:`config-auth` ``github``
 that means the :ref:`gate repository <config-gate-repository>` alone: a local file has no
 source repository for GitHub to rule on, so **anyone whose token passes the gate can download
 every local file**. Publish a package as a release asset instead if its audience is narrower
 than the gate's.
+
+.. _config-files-in-place:
+
+Serving files in place
+~~~~~~~~~~~~~~~~~~~~~~
+
+An entry may be a mapping instead of a string. A bare string is the mapping
+``{path: <string>}`` written short, so the two shapes share every rule above:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 16 16 68
+
+   * - Key
+     - Type
+     - Meaning
+   * - ``path``
+     - string, required
+     - What a string entry would have been: a directory, a file or a glob, relative to the
+       config file. Hidden files, filename rules, symlinks and sorting are all as above.
+   * - ``in_place``
+     - boolean, default ``false``
+     - ``true`` says the packages **already sit inside the output directory** and are to be
+       indexed and linked where they are, instead of being copied to
+       ``<out>/files/<project>/``. ``false`` is the same as writing the string.
+
+No other key is accepted, and ``in_place`` must be a YAML boolean — a quoted ``"true"`` or a
+number is an error rather than a guess, because the answer decides whether a package is
+copied.
+
+.. code-block:: yaml
+
+   # index.yml — built with: ghr-pypi index --config index.yml --out site
+   files:
+     - ./dist                 # copied to site/files/<project>/
+     - path: ./site/wheels    # linked where it sits; nothing is copied
+       in_place: true
+
+``path`` is still relative to the config file, not to ``--out``, so it has to spell the output
+directory out — ``./site/wheels`` above. Because every entry must yield a package while the
+file is validated, the output directory and the packages in it have to exist before the build
+starts.
+
+**Where an in-place file may be.** Three rules, each a build error (see :ref:`cli` for the
+messages):
+
+* It must be **inside** ``--out``.
+* It must be in a **subdirectory** of ``--out``, not directly at its root.
+* The top-level directory it is under must not be ``simple``, ``files`` or ``_assets`` — the
+  three trees the build itself writes. The comparison ignores case, so ``Files/`` is refused
+  as well: on a case-insensitive filesystem it *is* ``files/``. Only the first component is
+  reserved; ``site/wheels/files/`` is an ordinary directory.
+
+These are checked by the command line, not while this file is validated, because the
+configuration does not know ``--out``: the same file can be valid for one output directory
+and refused for another. They are still checked before the token is asked for, before any
+network request, and before anything is written. Paths are compared fully resolved, so
+``--out`` may be spelled through a symlink — and a symlinked directory inside ``--out`` that
+leads outside it is, correctly, not inside it.
+
+A fourth rule only bites on a filesystem that ignores letter case: **the path must be
+spelled as it is on disk.** There, ``./site/Wheels`` finds a directory named ``wheels``, but
+the index link would be built from the spelling in this file and a case-sensitive host
+would answer it with a 404. Every component below ``--out``, the filename included, is
+compared with the name actually stored, and a difference is a build error that shows the
+stored spelling. How ``--out`` itself is spelled does not matter.
+
+**Links.** An in-place file is linked at ``../../`` followed by its path relative to
+``--out`` — relative to ``simple/<project>/``, like every link into the site, so the site
+stays relocatable. The path is written with ``/`` separators and URL-encoded:
+``site/my wheels/demo_lib-1.0-py3-none-any.whl`` is linked as
+``../../my%20wheels/demo_lib-1.0-py3-none-any.whl``. The directory names are yours to choose;
+the *filename* must still be publishable, exactly as for a copied file.
+
+**Nothing is copied.** ``<out>/files/`` is not involved: a build whose local files are all in
+place does not create it, and the staging, re-hashing and "replaced with different content"
+warning described above do not happen. The file is hashed once, where it sits, when it is
+collected.
+
+**Metadata is written beside the wheel.** With :ref:`config-metadata` enabled, each in-place
+wheel's :pep:`658` metadata is written to ``<wheel>.metadata`` in the wheel's own directory,
+under every ``assets`` mode. This is the one thing the build writes into a directory of
+yours, so that directory must be writable by the build. A sidecar already there with
+identical content is left untouched, so a rebuild that changes nothing rewrites nothing; one
+with different content is overwritten, and the build says so first::
+
+   warning: wheels/demo_lib-1.0-py3-none-any.whl.metadata replaced: it did not match the wheel's metadata
+
+With ``metadata: false`` nothing
+is written or advertised, and a sidecar that is already there is neither read nor removed.
+Sidecars are never cleaned up when their wheel goes away.
+
+**Caching.** Copied files get a long-lived ``immutable`` cache policy from the ``cloudflare``
+target and its Worker, because the build wrote them and nothing else will. In-place files do
+not: nothing stops a file changing where it sits, so no rule calls it immutable. See
+:ref:`targets` for what each target emits instead.
+
+**Mixing the two.** Copied and in-place entries can share one list. Order, precedence against
+:ref:`config-repositories` and the duplicate-filename rule are unchanged — entries are taken
+in the order written, and when a copied file and an in-place file have the same *filename*
+the first one is indexed and the other is reported as a ``duplicate asset``.
+
+**In place wins over a copied glob or directory.** The same *file* can be reached both ways:
+``**/*.whl`` beside the output directory also matches the packages an ``in_place`` entry
+lists. A glob or a directory sweeps up whatever is there, so that says nothing about this
+file in particular, and it is served in place — whichever of the two entries is written
+first:
+
+.. code-block:: yaml
+
+   files:
+     - "**/*.whl"             # reaches site/wheels/ too
+     - path: ./site/wheels    # ... whose packages are in place regardless
+       in_place: true
+
+Only the mode is decided that way. The file keeps the *position* of its first occurrence in
+the list — here, among the glob's matches — and position is what settles a duplicate
+filename. What is still refused is a copied entry that names the very file, literally::
+
+   error: index.yml: /work/site/wheels/demo_lib-1.0-py3-none-any.whl is listed both in place and to be copied
+
+That is a request rather than a sweep, and honouring both would publish one file at two
+URLs, so it is an error rather than a precedence question. Remove one of the two entries.
+
+.. warning::
+
+   **A file changed in place after a build leaves the index advertising a stale hash until
+   the next build.** A copied file is a snapshot: it is staged, re-hashed and verified
+   against the hash in the index, and the build fails if they differ. An in-place file
+   cannot be — the index records the hash the file had when it was collected, and the file
+   stays where anything can rewrite it. Replace a wheel in an in-place directory and every
+   install of it fails hash verification until you rebuild; the same goes for a wheel
+   rewritten *during* a build, which nothing detects. Rebuild whenever the directory
+   changes, and prefer a new version to new bytes under an old filename.
+
+**In a private index.** In-place files are as private as the host makes their directories.
+The ``cloudflare`` Worker authenticates every request, so under ``assets: redirect`` they are
+behind the same check as the rest of the site. The ``nginx`` target gates each in-place
+directory with its own ``location`` block under ``assets: redirect``, and three properties
+of that are worth knowing before relying on it:
+
+* **The directory is protected for as long as this key lists it.** Every directory an
+  ``in_place`` entry lists a package in is gated — also when none of those packages reaches
+  the index because each is :ref:`excluded <config-exclude>`, loses a duplicate filename to
+  another source, or is skipped for its name: the files are still in the served tree. The
+  gate follows the entry, though, not the files. The ``/files/`` gate is written in every
+  redirect build; an in-place directory's is not. Remove the entry and the next generated
+  configuration has no block for that directory — while the packages are still in the
+  served tree, now public. Remove the files as well, or keep a ``location`` of your own.
+* **The whole directory tree is gated**, not only the packages: everything in the directory
+  and everything beneath it goes behind the password. Do not point an in-place entry at a
+  directory that also holds something meant to be public.
+* **Only the real directory is gated.** A symlink elsewhere in the served tree that points
+  into an in-place directory — ``site/alias -> real`` — is a second URL for the same
+  packages, and it is not gated: the build gates the directory the files resolve to, and
+  knows nothing of the link.
+
+**Some directory names are refused** under ``assets: redirect``, whichever target is used.
+A gate is written into the host's configuration, so the directory's path may contain only
+letters, digits, ``.``, ``_``, ``-`` and the ``/`` between components. Anything else — a
+space, for one — fails the build, before any request or write, rather than being escaped;
+:ref:`cli` has the message. The restriction is this mode's only.
+
+Under ``assets: link`` and ``mirror`` neither target protects an in-place directory at all.
 
 .. _config-templates:
 
@@ -534,8 +723,9 @@ at the canonical URLs through ``Accept``-header content negotiation on
               ``--config``, so it is a configuration-file mode.
 
 Decides where the file links in the index point, and therefore who serves the packages.
-Files from :ref:`config-files` are outside this choice: they are always copied into
-``<out>/files/``.
+Files from :ref:`config-files` are outside this choice: they are always served by the site
+itself — copied into ``<out>/files/``, or linked :ref:`where they already sit
+<config-files-in-place>`.
 
 ``link``
    The default. Every link points at the asset's own GitHub release URL and no package
@@ -730,8 +920,9 @@ downloading the wheel.
   :ref:`config-missing-metadata` decides between extracting the metadata and warning about
   the gap.
 * **Local files** (:ref:`config-files`): metadata is extracted from every local wheel and
-  written beside its copy in ``<out>/files/``, under every ``assets`` mode. Local wheels are
-  not counted in the coverage warning above.
+  written beside its copy in ``<out>/files/`` — or, for a wheel served
+  :ref:`in place <config-files-in-place>`, beside the wheel in its own directory — under
+  every ``assets`` mode. Local wheels are not counted in the coverage warning above.
 
 With ``metadata: false`` no ``.metadata`` asset is ever paired, nothing is extracted, nothing
 is advertised, and the coverage warnings are suppressed. That includes redirect mode, where it
@@ -896,6 +1087,11 @@ Every failure below raises ``ConfigError``, which the command line prints prefix
 ``error:`` before exiting with status 1. ``{path}`` is the path passed to ``--config``.
 Validation runs in the order listed, so only the first problem is reported.
 
+Five more ``files`` errors are not in this list because they are not raised here: whether an
+``in_place`` file really is somewhere it can be served from — and, under ``assets: redirect``,
+gated — depends on ``--out``, which this file does not know. The command line checks that
+immediately afterwards — see :ref:`cli`.
+
 ``cannot read config file {path}: {error}``
    **Cause:** the file could not be opened or read — it does not exist, is a directory, or
    permissions deny it.
@@ -954,13 +1150,30 @@ Validation runs in the order listed, so only the first problem is reported.
    not an error.
    **Fix:** write it as a YAML list, or remove the key.
 
-``{path}: 'files' entries must be strings, got {entry!r}``
-   **Cause:** an entry parsed as something other than a string.
-   **Fix:** quote it.
+``{path}: 'files' entries must be strings or mappings, got {entry!r}``
+   **Cause:** an entry parsed as something that is neither a string nor a mapping — a
+   number, a nested list, or ``null`` from a ``-`` with nothing after it.
+   **Fix:** quote it, or write the mapping form: ``path:`` and, optionally, ``in_place:``.
+
+``{path}: files entry {entry!r} has unknown key(s): {names}``
+   **Cause:** a mapping entry has a key other than ``path`` and ``in_place``; the sorted
+   list of offenders is included, after the whole entry as parsed. ``in-place`` and
+   ``inplace`` land here.
+   **Fix:** remove or rename the key.
+
+``{path}: files entry {entry!r} needs a 'path' string``
+   **Cause:** a mapping entry has no ``path``, or one that is not a string — ``path:`` with
+   no value, a list of paths, an empty mapping.
+   **Fix:** give the entry one ``path`` string. Several paths are several entries.
+
+``{path}: files entry {entry_path!r}: 'in_place' must be true or false``
+   **Cause:** ``in_place`` did not parse as a YAML boolean — ``"true"`` in quotes, or a
+   number. The entry is named by its ``path``.
+   **Fix:** use an unquoted ``true`` or ``false``, or drop the key for ``false``.
 
 ``{path}: 'files' entries must not be empty``
-   **Cause:** an entry is an empty string or nothing but whitespace — ``- ""``. It would
-   otherwise resolve to the config file's own directory.
+   **Cause:** an entry — or a mapping entry's ``path`` — is an empty string or nothing but
+   whitespace: ``- ""``. It would otherwise resolve to the config file's own directory.
    **Fix:** remove the entry, or write ``.`` if the config file's directory is what you meant.
 
 ``{path}: files entry {entry!r} matched no wheels or sdists``
@@ -992,6 +1205,15 @@ Validation runs in the order listed, so only the first problem is reported.
    resolved one at a time, in order, so this can be reported for an earlier entry before any
    of the four messages above is reported for a later one.
    **Fix:** fix the permissions, or point the entry somewhere the build can read.
+
+``{path}: {file} is listed both in place and to be copied``
+   **Cause:** one file is reached by an ``in_place: true`` entry and is also *named
+   literally* by an entry that is not. ``{file}`` is the resolved absolute path. A copied
+   glob or directory that reaches an in-place file is not this error: the file is simply
+   served in place. Like the message above it is raised as each entry is resolved, so it
+   names the first such file of the *later* of the two entries, and can precede a
+   resolution error in an entry further down.
+   **Fix:** remove one of the two entries. See :ref:`config-files-in-place`.
 
 ``{path}: 'exclude_repositories' must be a list of patterns``
    **Cause:** ``exclude_repositories`` is present but is not a list — a bare string is the
@@ -1188,7 +1410,8 @@ Complete example
 
 Every key but the two that belong to ``assets: redirect`` — :ref:`config-auth` and
 :ref:`config-gate-repository` — annotated. This configuration copies a local ``dist/``
-directory and mirrors two named repositories and a pattern's worth of others into a
+directory, serves a second one where it already sits inside the output directory, and
+mirrors two named repositories and a pattern's worth of others into a
 self-contained site served from a custom domain, with overridden templates and both output
 formats.
 
@@ -1197,10 +1420,14 @@ formats.
    # index.yml — passed as: ghr-pypi index --config index.yml --out site
 
    # Optional. Local wheels and sdists: directories (scanned flat), single
-   # files, or globs, relative to THIS file. Always copied into site/files/.
+   # files, or globs, relative to THIS file. Copied into site/files/ — unless
+   # the entry is a mapping with 'in_place: true', for packages that already
+   # sit inside the output directory and are linked where they are.
    # Written above 'repositories', so a local file wins a duplicate filename.
    files:
      - ./dist
+     - path: ./site/wheels
+       in_place: true
 
    # Optional. Releases from these repositories are aggregated, in order.
    # On a filename collision the first repository listed wins. Omit the key to

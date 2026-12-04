@@ -195,6 +195,10 @@ class CloudflareTarget:
         Adding one here would be redundant at best and a silent drift risk at
         worst, if the two ever disagreed.
 
+        Packages indexed in place get the ``.metadata`` type, per directory,
+        and nothing else. They are not under ``files/`` and nothing stops
+        them changing where they sit, so no rule calls them immutable.
+
         Under ``assets: redirect`` it writes the redirector *instead*, and
         ``_headers`` is deliberately absent. Pages does not apply that file to a
         Function's response, and in advanced mode every response — index pages
@@ -218,12 +222,21 @@ class CloudflareTarget:
                 "  Cache-Control: public, max-age=300, must-revalidate\n",
             ]
             # files/ holds mirrored assets, and — under any mode — files
-            # indexed from the local `files` key
-            if site.assets == "mirror" or index.has_local_files(site.projects):
+            # copied there from the local `files` key
+            if site.assets == "mirror" or index.has_copied_files(site.projects):
                 lines += [
                     "\n/files/*\n",
                     "  Cache-Control: public, max-age=31536000, immutable\n",
                     "\n/files/*.metadata\n",
+                    "  Content-Type: application/octet-stream\n",
+                ]
+            # Quoted by the function that quotes the index links: a rule is
+            # matched against the request path, and `:` and `*` in a rule are
+            # placeholders. Every configured directory, whether or not the
+            # index lists anything from it — a rule nothing matches is inert.
+            for directory in site.in_place_directories:
+                lines += [
+                    f"\n/{index.quote_site_path(directory)}/*.metadata\n",
                     "  Content-Type: application/octet-stream\n",
                 ]
             headers = site.out_dir / "_headers"

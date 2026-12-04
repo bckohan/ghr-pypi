@@ -635,7 +635,34 @@ def test_files_same_name_in_two_directories_keeps_both_in_entry_order(tmp_path):
     [
         ("files: []\n", "'files' must be a non-empty list of paths"),
         ("files: dist\n", "'files' must be a non-empty list of paths"),
-        ("files: [3]\n", "'files' entries must be strings, got 3"),
+        ("files: [3]\n", "'files' entries must be strings or mappings, got 3"),
+        (
+            "files: [[dist]]\n",
+            r"'files' entries must be strings or mappings, got \['dist'\]",
+        ),
+        (
+            "files: [{path: dist, in_plce: true, mode: x}]\n",
+            r"files entry \{.*\} has unknown key\(s\): in_plce, mode",
+        ),
+        ("files: [{in_place: true}]\n", r"files entry \{.*\} needs a 'path' string"),
+        ("files: [{path: 3}]\n", r"files entry \{'path': 3\} needs a 'path' string"),
+        (
+            "files: [{path: dist, in_place: 1}]\n",
+            "files entry 'dist': 'in_place' must be true or false",
+        ),
+        (
+            'files: [{path: dist, in_place: "yes"}]\n',
+            "files entry 'dist': 'in_place' must be true or false",
+        ),
+        ('files: [{path: " ", in_place: true}]\n', "'files' entries must not be empty"),
+        (
+            "files: [{path: missing, in_place: true}]\n",
+            "files entry 'missing' not found",
+        ),
+        (
+            "files: [{path: empty, in_place: true}]\n",
+            "files entry 'empty' contains no wheels or sdists",
+        ),
         ('files: [""]\n', "'files' entries must not be empty"),
         ('files: [" "]\n', "'files' entries must not be empty"),
         ("files: [missing]\n", "files entry 'missing' not found"),
@@ -741,3 +768,151 @@ def test_files_glob_through_a_symlinked_directory_names_the_matched_file(tmp_pat
     else:
         expected = (tmp_path / "real").resolve() / "a-1.0.tar.gz"
     assert cfg.files == (expected,)
+
+
+def test_files_mapping_entry_defaults_to_copied(tmp_path):
+    make_packages(tmp_path / "dist", "a-1.0.tar.gz")
+    cfg = load(write(tmp_path, "files: [{path: dist}]\n"))
+    assert cfg.files == ((tmp_path / "dist" / "a-1.0.tar.gz").resolve(),)
+    assert cfg.files_in_place == frozenset()
+
+
+def test_files_in_place_false_is_copied(tmp_path):
+    make_packages(tmp_path / "dist", "a-1.0.tar.gz")
+    cfg = load(write(tmp_path, "files: [{path: dist, in_place: false}]\n"))
+    assert len(cfg.files) == 1
+    assert cfg.files_in_place == frozenset()
+
+
+def test_files_in_place_defaults_to_empty(tmp_path):
+    make_packages(tmp_path / "dist", "a-1.0.tar.gz")
+    assert Config().files_in_place == frozenset()
+    assert load(write(tmp_path, "files: [dist]\n")).files_in_place == frozenset()
+
+
+def test_files_in_place_entry_is_the_subset_served_where_it_sits(tmp_path):
+    make_packages(tmp_path / "dist", "a-1.0.tar.gz")
+    make_packages(tmp_path / "site" / "wheels", "c-1.0.tar.gz", "b-1.0.tar.gz")
+    cfg = load(
+        write(
+            tmp_path,
+            "files:\n  - path: ./site/wheels\n    in_place: true\n  - ./dist\n",
+        )
+    )
+    wheels = (tmp_path / "site" / "wheels").resolve()
+    # one ordered tuple for both modes: order is still precedence
+    assert cfg.files == (
+        wheels / "b-1.0.tar.gz",
+        wheels / "c-1.0.tar.gz",
+        (tmp_path / "dist").resolve() / "a-1.0.tar.gz",
+    )
+    assert cfg.files_in_place == {wheels / "b-1.0.tar.gz", wheels / "c-1.0.tar.gz"}
+    assert isinstance(cfg.files_in_place, frozenset)
+
+
+@pytest.mark.parametrize(
+    "entry", ["site/wheels/a-1.0.tar.gz", '"site/**/*.tar.gz"', "site/wheels"]
+)
+def test_files_in_place_path_takes_every_entry_shape(tmp_path, entry):
+    make_packages(tmp_path / "site" / "wheels", "a-1.0.tar.gz")
+    cfg = load(write(tmp_path, f"files: [{{path: {entry}, in_place: true}}]\n"))
+    expected = (tmp_path / "site" / "wheels").resolve() / "a-1.0.tar.gz"
+    assert cfg.files == (expected,)
+    assert cfg.files_in_place == {expected}
+
+
+def test_files_in_place_dedupes_within_its_own_mode(tmp_path):
+    make_packages(tmp_path / "wheels", "a-1.0.tar.gz", "b-1.0.tar.gz")
+    cfg = load(
+        write(
+            tmp_path,
+            "files:\n"
+            "  - {path: wheels/b-1.0.tar.gz, in_place: true}\n"
+            "  - {path: wheels, in_place: true}\n",
+        )
+    )
+    assert [path.name for path in cfg.files] == ["b-1.0.tar.gz", "a-1.0.tar.gz"]
+    assert cfg.files_in_place == set(cfg.files)
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        "[wheels/a-1.0.tar.gz, {path: wheels, in_place: true}]",
+        "[{path: wheels, in_place: true}, wheels/a-1.0.tar.gz]",
+        "[{path: wheels/a-1.0.tar.gz, in_place: true}, wheels/a-1.0.tar.gz]",
+        '[{path: wheels/a-1.0.tar.gz}, {path: "wheels/*", in_place: true}]',
+        # a glob and a directory beside the literal change nothing: the file
+        # was still asked for by name both ways
+        '["wheels/*", wheels/a-1.0.tar.gz, {path: wheels, in_place: true}]',
+        "[{path: wheels, in_place: true}, wheels, wheels/../wheels/a-1.0.tar.gz]",
+    ],
+)
+def test_files_named_to_be_copied_and_listed_in_place_is_an_error(tmp_path, entries):
+    # a copied entry naming the file itself is a request, not a sweep: the
+    # two would publish one filename at two URLs
+    make_packages(tmp_path / "wheels", "a-1.0.tar.gz")
+    cfg_file = write(tmp_path, f"files: {entries}\n")
+    with pytest.raises(ConfigError) as raised:
+        load(cfg_file)
+    listed = (tmp_path / "wheels").resolve() / "a-1.0.tar.gz"
+    assert str(raised.value) == (
+        f"{cfg_file}: {listed} is listed both in place and to be copied"
+    )
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        "[wheels, {path: wheels/a-1.0.tar.gz, in_place: true}]",
+        "[{path: wheels/a-1.0.tar.gz, in_place: true}, wheels]",
+        '[{path: "wheels/*", in_place: true}, wheels/../wheels]',
+        '["**/*.tar.gz", {path: wheels, in_place: true}]',
+        '[{path: wheels, in_place: true}, "**/*.tar.gz"]',
+        '["wheels/*", wheels, {path: "wheels/a-*", in_place: true}, "**/*.tar.gz"]',
+    ],
+)
+def test_files_in_place_wins_over_a_copied_glob_or_directory(tmp_path, entries):
+    # a glob or a directory sweeps up whatever is there, the in-place files
+    # included; only the in-place entry says anything about this file
+    make_packages(tmp_path / "wheels", "a-1.0.tar.gz")
+    cfg = load(write(tmp_path, f"files: {entries}\n"))
+    listed = (tmp_path / "wheels").resolve() / "a-1.0.tar.gz"
+    assert cfg.files == (listed,)
+    assert cfg.files_in_place == {listed}
+
+
+@pytest.mark.parametrize(
+    "entries, order",
+    [
+        (
+            '["**/*.tar.gz", {path: site/wheels, in_place: true}]',
+            ["a-1.0.tar.gz", "b-1.0.tar.gz", "c-1.0.tar.gz"],
+        ),
+        (
+            '[{path: site/wheels, in_place: true}, "**/*.tar.gz"]',
+            ["b-1.0.tar.gz", "a-1.0.tar.gz", "c-1.0.tar.gz"],
+        ),
+        (
+            '[zzz, "**/*.tar.gz", {path: site/wheels, in_place: true}]',
+            ["c-1.0.tar.gz", "a-1.0.tar.gz", "b-1.0.tar.gz"],
+        ),
+    ],
+)
+def test_files_in_place_winner_keeps_its_first_position(tmp_path, entries, order):
+    # which mode a file is served in and where it stands in the precedence
+    # order are separate questions; the second is still first-occurrence
+    make_packages(tmp_path / "dist", "a-1.0.tar.gz")
+    make_packages(tmp_path / "site" / "wheels", "b-1.0.tar.gz")
+    make_packages(tmp_path / "zzz", "c-1.0.tar.gz")
+    cfg = load(write(tmp_path, f"files: {entries}\n"))
+    assert [path.name for path in cfg.files] == order
+    assert cfg.files_in_place == {
+        (tmp_path / "site" / "wheels").resolve() / "b-1.0.tar.gz"
+    }
+
+
+def test_files_first_is_unaffected_by_in_place_entries(tmp_path):
+    make_packages(tmp_path / "wheels", "a-1.0.tar.gz")
+    text = "repositories: [a/b]\nfiles: [{path: wheels, in_place: true}]\n"
+    assert load(write(tmp_path, text)).files_first is False

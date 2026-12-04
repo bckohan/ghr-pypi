@@ -757,3 +757,77 @@ test("github: a local file sits behind the gate", async (t) => {
   assert.equal((await worker.fetch(tokenAuth(file), makeGithubEnv())).status, 401);
   assert.ok(refused.upstreamCalls() >= 1);
 });
+
+// --- files served in place --------------------------------------------------
+
+const IN_PLACE = "/wheels/sub/inp-1.0-py3-none-any.whl";
+
+test("an in-place sidecar is typed so a resolver can read it", async (t) => {
+  installStubs(t);
+  // Outside /files/ and /_assets/: the directory is the user's, and Pages
+  // would still guess text/plain for the extension.
+  const response = await worker.fetch(auth(`${IN_PLACE}.metadata`), makeEnv());
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), "STATIC");
+  assert.equal(response.headers.get("Content-Type"), "application/octet-stream");
+});
+
+test("an in-place sidecar is never called immutable", async (t) => {
+  installStubs(t);
+  // Nothing stops a file changing where it sits, so it gets the short page
+  // lifetime rather than the year a copied or extracted sidecar gets.
+  const response = await worker.fetch(auth(`${IN_PLACE}.metadata`), makeEnv());
+  assert.equal(response.headers.get("Cache-Control"), "private, max-age=300");
+});
+
+test("an in-place wheel is private, short-lived and keeps its own type", async (t) => {
+  installStubs(t);
+  const response = await worker.fetch(auth(IN_PLACE), makeEnv());
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("Cache-Control"), "private, max-age=300");
+  assert.notEqual(response.headers.get("Content-Type"), "application/octet-stream");
+});
+
+test("only a wheel's sidecar is typed outside /files/", async (t) => {
+  installStubs(t);
+  // `.metadata` alone is not the PEP 658 name: a stray file of the user's own
+  // keeps whatever type Pages gave it.
+  for (const path of ["/wheels/notes.metadata", "/wheels/inp-1.0.tar.gz.metadata"]) {
+    const response = await worker.fetch(auth(path), makeEnv());
+    assert.equal(response.status, 200);
+    assert.notEqual(response.headers.get("Content-Type"), "application/octet-stream");
+  }
+});
+
+test("a missing in-place sidecar is passed through untouched", async (t) => {
+  installStubs(t);
+  const env = makeEnv({
+    ASSETS: {
+      fetch: async () =>
+        new Response("nope", { status: 404, headers: { "Content-Type": "text/plain" } }),
+    },
+  });
+  const response = await worker.fetch(auth(`${IN_PLACE}.metadata`), env);
+  assert.equal(response.status, 404);
+  assert.equal(response.headers.get("Content-Type"), "text/plain");
+  assert.equal(response.headers.get("Cache-Control"), null);
+});
+
+test("an in-place file is refused without credentials and never reaches GitHub", async (t) => {
+  const stubs = installStubs(t);
+  for (const path of [IN_PLACE, `${IN_PLACE}.metadata`]) {
+    const response = await worker.fetch(get(path), makeEnv());
+    assert.equal(response.status, 401);
+  }
+  assert.equal(stubs.upstreamCalls(), 0);
+});
+
+test("github: an in-place file sits behind the gate", async (t) => {
+  const ok = githubStubs(t);
+  const served = await worker.fetch(tokenAuth(`${IN_PLACE}.metadata`), makeGithubEnv());
+  assert.equal(served.status, 200);
+  assert.equal(served.headers.get("Content-Type"), "application/octet-stream");
+  assert.equal(ok.requests[0].url, GATE_URL);
+  githubStubs(t, { gate: 404 });
+  assert.equal((await worker.fetch(tokenAuth(IN_PLACE), makeGithubEnv())).status, 401);
+});

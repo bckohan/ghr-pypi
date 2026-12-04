@@ -72,11 +72,14 @@ class SiteContext:
     assets: AssetMode
     """Where the index's links point — ``"link"``, ``"mirror"`` or
     ``"redirect"``. A target reads it to vary what it emits: ``files/``
-    holds mirrored assets under ``"mirror"`` and, under any mode, files indexed
-    from the local ``files`` key (:func:`ghr_pypi.index.has_local_files`), and
-    ``"redirect"`` points every link at the site's own ``_assets/`` paths, which
-    something on the host must be set up to serve — which is why a target only
-    ever sees this value if it declares ``supports_redirect``."""
+    holds mirrored assets under ``"mirror"`` and, under any mode, files copied
+    there from the local ``files`` key
+    (:func:`ghr_pypi.index.has_copied_files`; files that key marks ``in_place``
+    are not copied and are not under ``files/`` — see
+    ``in_place_directories``), and ``"redirect"`` points every link to a GitHub
+    asset at the site's own ``_assets/`` paths, which something on the host
+    must be set up to serve — which is why a target only ever sees this value
+    if it declares ``supports_redirect``."""
 
     formats: tuple[Formats, ...]
     """Which representations were written — ``"html"``, ``"json"``, or both, in
@@ -94,6 +97,24 @@ class SiteContext:
     """Under ``auth: github``, the ``OWNER/NAME`` whose readability gates the
     index pages — already validated and defaulted by the CLI, so a target may
     interpolate it. None whenever ``auth`` is ``"basic"``."""
+
+    in_place_directories: tuple[str, ...] = ()
+    """Every directory the configuration serves packages from in place — the
+    sorted, unique site-relative POSIX paths, without a leading or trailing
+    slash (``wheels``, ``wheels/sub``), of the files the ``files`` key marks
+    ``in_place``. These are the places outside ``files/`` and ``_assets/``
+    where the site holds packages, so whatever a target does for those two
+    prefixes it has to consider for each of these; a target serving
+    ``"redirect"`` must put every one behind its credentials.
+
+    It is every *configured* directory, deliberately not derived from
+    ``projects``: a package that is excluded, loses a duplicate-filename
+    contest or is skipped for its name leaves the index and stays on disk, in
+    the served tree. A directory none of whose files survived into
+    ``projects`` is therefore still listed here, and still has to be gated.
+    Under ``"redirect"`` the CLI has already refused any name outside
+    ``[A-Za-z0-9._/-]``. Defaulted so a target built before the field existed
+    keeps constructing."""
 
 
 @runtime_checkable

@@ -174,11 +174,16 @@ alongside `repositories`:
 files:
   - ./dist                              # every wheel and sdist directly inside
   - wheelhouse/**/*.whl                 # or a glob; `**` recurses
+  - path: ./site/wheels                 # already inside --out: linked where
+    in_place: true                      # it sits instead of being copied
 ```
 
 Local files are copied into `site/files/<project>/` and linked relatively,
 whatever `assets` says, and a build from `files` alone needs no token and
-makes no network request. When a local file and a release asset share a
+makes no network request. An entry marked `in_place: true` is for packages
+that already sit in a subdirectory of the output directory: they are indexed
+and linked where they are and nothing is copied — which also means a file
+changed there after a build is served with a stale hash until the next build. When a local file and a release asset share a
 filename, whichever of `files` and `repositories` is written first in the
 config wins. The "How do I index a directory of files?" guide and the
 `files` entry of the configuration reference in the documentation have the

@@ -125,6 +125,44 @@ The other error lines
    Configuration validation. Every message is listed with its cause and fix in
    :ref:`configuration`.
 
+``error: in-place file <file> is not inside the output directory <out>``
+   A :ref:`config-files` entry says ``in_place: true``, but the file it names is not under
+   ``--out``. The two are relative to different things — ``path`` to the config file,
+   ``--out`` to the working directory — so check that they describe the same place. A
+   symlinked directory inside ``--out`` that leads elsewhere also lands here. If the
+   packages really live outside the site, drop ``in_place`` and let them be copied.
+
+``error: in-place file <file> must be in a subdirectory of the output directory <out>``
+   The file is at the root of ``--out``. Move the packages into a directory of their own.
+
+``error: in-place file <file> is inside the reserved 'files/' directory of <out>``
+   Or ``'simple/'``, or ``'_assets/'``: the build writes those three trees itself, and
+   packages cannot be served in place from any of them. Letter case does not get around it —
+   ``Files/`` is reported as ``'files/'``. Use a differently named directory.
+
+``error: in-place file <file> does not match the case of the path on disk (<actual>)``
+   The filesystem ignores letter case, so the entry found the file under a spelling that is
+   not the one on disk — ``site/Wheels`` for a directory really named ``wheels``. The index
+   would link the spelling you typed, and a case-sensitive host would answer it with a 404.
+   ``<actual>`` is the path as it is stored: write the entry that way, or rename what is on
+   disk.
+
+``error: in-place directory '<directory>' cannot be password-protected under 'assets: redirect'; use only letters, digits, '.', '_' and '-' in its path``
+   Under ``assets: redirect`` every directory that holds in-place packages has to be put
+   behind the index's credentials, and its name is written into the host's configuration to
+   do it. A name with anything else in it — a space, for instance — is refused rather than
+   escaped. Rename the directory; ``/`` between its components is fine. The other
+   ``assets`` modes do not restrict the name.
+
+   All five are checked before the token, before any request and before anything is
+   written, so they cost nothing to hit and leave nothing behind. See
+   :ref:`config-files-in-place`.
+
+``error: <path>: <file> is listed both in place and to be copied``
+   One file is listed by an ``in_place: true`` entry and *named*, literally, by a plain one.
+   The two would publish it at two URLs. Remove one of them. A plain glob or directory that
+   merely sweeps up an in-place file is not this error — the file is served in place.
+
 ``error: unknown target 'x'; available: cloudflare, nginx, static``
    ``--target``, or the config file's ``target``, names something that is not registered.
    Every registered name is listed, so the message is also the answer. A plugin target
@@ -152,7 +190,9 @@ The other error lines
 
 ``error: writing metadata for a local file failed: ...``
    The :pep:`658` sidecar beside a copied local wheel could not be written into
-   ``<out>/files/`` — again an unwritable or full output directory.
+   ``<out>/files/`` — again an unwritable or full output directory. For a wheel served
+   :ref:`in place <config-files-in-place>` the sidecar goes beside the wheel, in a directory
+   of yours: make it writable by the build, or set ``metadata: false``.
 
 ``error: <target> target failed: ...``
    The deployment target could not write its artifacts — an unwritable ``--target-out``, a
@@ -177,13 +217,20 @@ Lines beginning with ``warning:`` never stop the build: duplicate filenames, uns
 names, omitted assets, unreadable wheels, and the :pep:`658` coverage report. An index can be
 published successfully and still be missing what you expected, so read them.
 
-Three of them explain a local file from :ref:`config-files` that is missing from the index:
+Four of them explain a local file from :ref:`config-files` that is missing from the index:
 
 ``warning: ignoring N file(s) under the output directory <out>; they are copies written by an earlier build``
    A ``files`` entry — typically a recursive glob such as ``**/*.whl`` — reaches into
-   ``--out``, where an earlier build left its own copies under ``files/``. They are never
+   ``<out>/files/``, where an earlier build left its own copies. They are never
    indexed, so the packages come from their real sources. Harmless; narrow the glob, or move
    the output directory, to silence it.
+
+``warning: ignoring N file(s) under the output directory <out>; to index files where they sit, list them with 'in_place: true'``
+   A plain ``files`` entry reaches packages inside ``--out`` that are *not* under
+   ``files/``, so they are not an earlier build's copies — and a plain entry would copy
+   them from the site into the site. They are left out. If you keep them in the output
+   directory on purpose, write the entry as a mapping with ``in_place: true`` — see
+   :ref:`howto-index-in-place`. If a broad glob swept them up by accident, narrow it.
 
 ``warning: skipping file '<name>': package filenames may contain only letters, digits, '.', '_', '+' and '-'``
    The filename holds a character — a space, ``#``, ``?`` — that would break its link in the
@@ -191,6 +238,15 @@ Three of them explain a local file from :ref:`config-files` that is missing from
 
 ``warning: skipping file '<name>': it has no project name``
    Nothing precedes the version in the filename (``-1.0.tar.gz``). Rename the file.
+
+One more is about a file the build *wrote*, in a directory of yours:
+
+``warning: <directory>/<wheel>.metadata replaced: it did not match the wheel's metadata``
+   A :pep:`658` sidecar was already sitting beside a wheel served
+   :ref:`in place <config-files-in-place>`, and its content was not what the wheel holds —
+   left over from a different build of the same filename, or edited by hand. The build has
+   overwritten it with the wheel's own metadata, which is what the index advertises. Nothing
+   to fix unless the old file was something you meant to keep.
 
 Next
 ====

@@ -205,6 +205,12 @@ class Config:
     In precedence order, each with its directory resolved and its filename
     as written. Empty when the key was not configured.
     """
+    files_in_place: frozenset[Path] = frozenset()
+    """The subset of ``files`` served where it sits instead of being copied.
+
+    From entries marked ``in_place: true``. Whether each one really is inside
+    the output directory is the CLI's check: only it knows ``--out``.
+    """
     files_first: bool = True
     """Whether local files are collected before repository releases.
 
@@ -361,8 +367,12 @@ def _posix(candidate: Path) -> str:
     return candidate.as_posix()
 
 
-def _entry_files(path: Path, base: Path, entry: str) -> list[Path]:
-    """Return the sorted package paths one ``files`` entry stands for."""
+def _entry_files(path: Path, base: Path, entry: str) -> tuple[list[Path], bool]:
+    """Return the sorted package paths one ``files`` entry stands for.
+
+    The flag beside them is True when the entry names one file literally,
+    rather than sweeping up whatever a glob or a directory holds.
+    """
     if is_pattern(entry):
         found = sorted(
             (
@@ -376,7 +386,7 @@ def _entry_files(path: Path, base: Path, entry: str) -> list[Path]:
             raise ConfigError(
                 f"{path}: files entry {entry!r} matched no wheels or sdists"
             )
-        return found
+        return found, False
     target = _absolute(base, entry)
     if target.is_dir():
         found = sorted(
@@ -392,24 +402,70 @@ def _entry_files(path: Path, base: Path, entry: str) -> list[Path]:
             raise ConfigError(
                 f"{path}: files entry {entry!r} contains no wheels or sdists"
             )
-        return found
+        return found, False
     if target.is_file():
         if not _is_package(target):
             raise ConfigError(
                 f"{path}: files entry {entry!r} is not a wheel (.whl) "
                 "or sdist (.tar.gz)"
             )
-        return [target]
+        return [target], True
     raise ConfigError(f"{path}: files entry {entry!r} not found: {target}")
 
 
-def _files(path: Path, raw: Any) -> tuple[Path, ...]:
+_FILES_ENTRY_KEYS = {"path", "in_place"}
+
+
+def _files_entry(path: Path, entry: Any) -> tuple[str, bool]:
+    """Return the path string of one ``files`` entry and whether it is in place.
+
+    A bare string is the mapping ``{path: <string>}`` written short, so both
+    shapes come out of here as one and share every rule that follows.
+    """
+    if isinstance(entry, str):
+        return entry, False
+    if not isinstance(entry, dict):
+        raise ConfigError(
+            f"{path}: 'files' entries must be strings or mappings, got {entry!r}"
+        )
+    if unknown := set(entry) - _FILES_ENTRY_KEYS:
+        raise ConfigError(
+            f"{path}: files entry {entry!r} has unknown key(s): "
+            f"{', '.join(sorted(map(str, unknown)))}"
+        )
+    entry_path = entry.get("path")
+    if not isinstance(entry_path, str):
+        raise ConfigError(f"{path}: files entry {entry!r} needs a 'path' string")
+    in_place = entry.get("in_place", False)
+    if not isinstance(in_place, bool):
+        # YAML already reads yes/no/on/off as booleans; what is left is a
+        # quoted string or a number, and guessing its truth would decide
+        # whether a package is copied
+        raise ConfigError(
+            f"{path}: files entry {entry_path!r}: 'in_place' must be true or false"
+        )
+    return entry_path, in_place
+
+
+def _files(path: Path, raw: Any) -> tuple[tuple[Path, ...], frozenset[Path]]:
     """Resolve the ``files`` key to absolute package paths.
 
-    An entry with an ``fnmatch`` metacharacter is a glob (``**`` recurses);
+    Returns every path in precedence order, and the subset to be served in
+    place rather than copied. An entry is a path string or a mapping
+    ``{path: <string>, in_place: <bool>}``.
+
+    A path with an ``fnmatch`` metacharacter is a glob (``**`` recurses);
     any other is a literal file or a directory scanned non-recursively. Each
     entry's matches are sorted, entries keep their order, and a path reached
     twice keeps its first position.
+
+    A file reached both ways — by an in-place entry and by a copied one — is
+    in place when the copied entry is a glob or a directory: those sweep up
+    whatever is there, and a recursive glob beside the output directory
+    cannot help reaching the in-place files inside it. Which entry came first
+    does not matter, and the file still keeps its first position. A copied
+    entry that names the file literally is an error instead: that is a
+    request, and honouring both would publish one filename at two URLs.
 
     Hidden files (names starting with ``.``) are never picked up from a
     directory or a glob. One named literally is returned like any other; it
@@ -418,21 +474,33 @@ def _files(path: Path, raw: Any) -> tuple[Path, ...]:
     if not isinstance(raw, list) or not raw:
         raise ConfigError(f"{path}: 'files' must be a non-empty list of paths")
     base = path.parent.resolve()
+    # a dict for its insertion order: position is precedence
     resolved: dict[Path, None] = {}
-    for entry in raw:
-        if not isinstance(entry, str):
-            raise ConfigError(f"{path}: 'files' entries must be strings, got {entry!r}")
+    served_in_place: set[Path] = set()
+    # the paths a copied entry names literally
+    named_to_copy: set[Path] = set()
+    for raw_entry in raw:
+        entry, in_place = _files_entry(path, raw_entry)
         if not entry.strip():
             raise ConfigError(f"{path}: 'files' entries must not be empty")
         try:
-            found = _entry_files(path, base, entry)
+            found, literal = _entry_files(path, base, entry)
         except OSError as error:
             raise ConfigError(
                 f"{path}: cannot read files entry {entry!r}: {error}"
             ) from error
-        for candidate in found:
-            resolved.setdefault(candidate)
-    return tuple(resolved)
+        if in_place:
+            served_in_place.update(found)
+        elif literal:
+            named_to_copy.update(found)
+        # checked as each entry is read, against everything read so far, so
+        # the error does not depend on which of the two was written first
+        if conflict := sorted(served_in_place & named_to_copy & set(found), key=_posix):
+            raise ConfigError(
+                f"{path}: {conflict[0]} is listed both in place and to be copied"
+            )
+        resolved.update(dict.fromkeys(found))
+    return tuple(resolved), frozenset(served_in_place)
 
 
 def load(path: Path) -> Config:
@@ -460,8 +528,9 @@ def load(path: Path) -> Config:
             raise ConfigError(f"{path}: 'repositories' contains duplicates")
         repositories = raw_repositories
     files: tuple[Path, ...] = ()
+    files_in_place: frozenset[Path] = frozenset()
     if (raw_files := raw.get("files")) is not None:
-        files = _files(path, raw_files)
+        files, files_in_place = _files(path, raw_files)
     # YAML mapping order is the user's precedence choice between the two
     # sources; safe_load preserves it
     order = list(raw)
@@ -582,6 +651,7 @@ def load(path: Path) -> Config:
     return Config(
         repositories=tuple(repositories),
         files=files,
+        files_in_place=files_in_place,
         files_first=files_first,
         templates=templates,
         title=title,

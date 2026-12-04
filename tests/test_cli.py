@@ -1,15 +1,18 @@
 import hashlib
 import json
+import os
 import urllib.error
+import urllib.parse
 import zipfile
 from importlib import resources
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from ghr_pypi import index
+from ghr_pypi import cli, index
 from ghr_pypi.cli import _expand_patterns, _resolve_config, app
-from ghr_pypi.config import ConfigError
+from ghr_pypi.config import Config, ConfigError
 from ghr_pypi.targets import get_target
 from tests.test_index import FILTER_RELEASES, FIXTURE_RELEASES, build_wheel_bytes
 
@@ -2230,3 +2233,868 @@ def test_cli_mirror_reports_an_unwritable_sidecar(tmp_path, monkeypatch):
     assert result.exit_code == 1, all_output(result)
     assert "error: writing package metadata failed: " in all_output(result)
     assert isinstance(result.exception, SystemExit), result.exception
+
+
+IN_PLACE_WHEEL = "inplace-2.0-py3-none-any.whl"
+
+
+def in_place_config(tmp_path, extra="", *, directory="wheels", copied=False):
+    """A config whose in-place wheel sits in ``site/<directory>/``.
+
+    With ``copied`` it also lists ``dist/``, holding ``LOCAL_WHEEL``, the
+    ordinary way. Returns ``(config, out, wheel)``.
+    """
+    out = tmp_path / "site"
+    target = out.joinpath(*directory.split("/"))
+    target.mkdir(parents=True, exist_ok=True)
+    wheel = target / IN_PLACE_WHEEL
+    wheel.write_bytes(
+        build_wheel_bytes(b"Metadata-Version: 2.1\nName: inplace\nVersion: 2.0\n")
+    )
+    entries = ["{" + f'path: "site/{directory}", in_place: true' + "}"]
+    if copied:
+        dist = tmp_path / "dist"
+        dist.mkdir(exist_ok=True)
+        (dist / LOCAL_WHEEL).write_bytes(build_wheel_bytes())
+        entries.insert(0, "dist")
+    cfg = config_file(tmp_path, f"files: [{', '.join(entries)}]\n{extra}")
+    return cfg, out, wheel
+
+
+def tree(root):
+    """Every file under ``root`` with its bytes, keyed by POSIX relative path."""
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def test_resolve_carries_the_in_place_subset(tmp_path):
+    cfg_file, out, wheel = in_place_config(tmp_path, copied=True)
+    cfg = resolve(config=cfg_file)
+    assert len(cfg.files) == 2
+    assert cfg.files_in_place == {wheel.parent.resolve() / wheel.name}
+
+
+def test_cli_files_build_links_every_file_where_it_is_on_disk(tmp_path, monkeypatch):
+    # one copied entry, one in place; then follow every link the index
+    # publishes the way a client would and check what is actually there
+    no_network(monkeypatch)
+    cfg, out, wheel = in_place_config(tmp_path, copied=True)
+    wheel_bytes = wheel.read_bytes()
+    result = runner.invoke(app, ["index", "--config", str(cfg), "--out", str(out)])
+    assert result.exit_code == 0, all_output(result)
+    assert "warning" not in all_output(result)
+
+    root = json.loads((out / "simple" / "index.json").read_text())
+    assert root["projects"] == [{"name": "inplace"}, {"name": "mirrored"}]
+    located = {}
+    for project in ("inplace", "mirrored"):
+        project_dir = out / "simple" / project
+        page = json.loads((project_dir / "index.json").read_text())
+        assert page["files"]
+        html = (project_dir / "index.html").read_text()
+        for entry in page["files"]:
+            assert not urllib.parse.urlsplit(entry["url"]).scheme
+            target = (project_dir / urllib.parse.unquote(entry["url"])).resolve()
+            assert target.is_file(), entry["url"]
+            assert target.name == entry["filename"]
+            digest = hashlib.sha256(target.read_bytes()).hexdigest()
+            assert entry["hashes"] == {"sha256": digest}
+            assert entry["size"] == target.stat().st_size
+            sidecar = target.with_name(target.name + ".metadata")
+            assert entry["core-metadata"] == {
+                "sha256": hashlib.sha256(sidecar.read_bytes()).hexdigest()
+            }
+            assert f'href="{entry["url"]}#sha256={digest}"' in html
+            located[entry["filename"]] = (entry["url"], target)
+
+    url, target = located[IN_PLACE_WHEEL]
+    assert url == f"../../wheels/{IN_PLACE_WHEEL}"
+    assert target == wheel.resolve()
+    # served where it sits: untouched, its sidecar beside it, no copy
+    assert wheel.read_bytes() == wheel_bytes
+    assert sorted(path.name for path in wheel.parent.iterdir()) == [
+        IN_PLACE_WHEEL,
+        f"{IN_PLACE_WHEEL}.metadata",
+    ]
+    assert not [name for name in tree(out / "files") if "inplace" in name]
+    assert not (out / "files" / "inplace").exists()
+
+    url, target = located[LOCAL_WHEEL]
+    assert url == f"../../files/mirrored/{LOCAL_WHEEL}"
+    assert target == (out / "files" / "mirrored" / LOCAL_WHEEL).resolve()
+    assert sorted(tree(out / "files")) == [
+        f"mirrored/{LOCAL_WHEEL}",
+        f"mirrored/{LOCAL_WHEEL}.metadata",
+    ]
+
+
+def test_cli_in_place_only_build_writes_nothing_under_files(tmp_path, monkeypatch):
+    no_network(monkeypatch)
+    cfg, out, wheel = in_place_config(tmp_path)
+    args = ["index", "--config", str(cfg), "--out", str(out)]
+    first = runner.invoke(app, args)
+    assert first.exit_code == 0, all_output(first)
+    assert not (out / "files").exists()
+    assert "warning" not in all_output(first)
+    # a second build over the same directory changes nothing and is not told
+    # that its own packages are an earlier build's copies
+    before = tree(out)
+    stamp = wheel.with_name(f"{IN_PLACE_WHEEL}.metadata").stat().st_mtime_ns
+    second = runner.invoke(app, args)
+    assert second.exit_code == 0, all_output(second)
+    assert "ignoring" not in all_output(second)
+    assert tree(out) == before
+    assert wheel.with_name(f"{IN_PLACE_WHEEL}.metadata").stat().st_mtime_ns == stamp
+
+
+def test_cli_in_place_directory_name_is_quoted_in_the_link(tmp_path, monkeypatch):
+    no_network(monkeypatch)
+    cfg, out, wheel = in_place_config(tmp_path, directory="my wheels/v 2")
+    result = runner.invoke(app, ["index", "--config", str(cfg), "--out", str(out)])
+    assert result.exit_code == 0, all_output(result)
+    project_dir = out / "simple" / "inplace"
+    (entry,) = json.loads((project_dir / "index.json").read_text())["files"]
+    assert entry["url"] == f"../../my%20wheels/v%202/{IN_PLACE_WHEEL}"
+    target = (project_dir / urllib.parse.unquote(entry["url"])).resolve()
+    assert target == wheel.resolve()
+    assert f'href="{entry["url"]}#sha256=' in (project_dir / "index.html").read_text()
+
+
+def test_cli_in_place_metadata_false_writes_no_sidecar(tmp_path, monkeypatch):
+    no_network(monkeypatch)
+    cfg, out, wheel = in_place_config(tmp_path, "metadata: false\n")
+    result = runner.invoke(app, ["index", "--config", str(cfg), "--out", str(out)])
+    assert result.exit_code == 0, all_output(result)
+    assert [path.name for path in wheel.parent.iterdir()] == [IN_PLACE_WHEEL]
+    (entry,) = json.loads((out / "simple" / "inplace" / "index.json").read_text())[
+        "files"
+    ]
+    assert "core-metadata" not in entry
+
+
+def test_cli_in_place_mirror_mode_extracts_beside_the_wheel(tmp_path, monkeypatch):
+    no_network(monkeypatch)
+    cfg, out, wheel = in_place_config(tmp_path, "assets: mirror\n")
+    result = runner.invoke(app, ["index", "--config", str(cfg), "--out", str(out)])
+    assert result.exit_code == 0, all_output(result)
+    sidecar = wheel.with_name(f"{IN_PLACE_WHEEL}.metadata")
+    (entry,) = json.loads((out / "simple" / "inplace" / "index.json").read_text())[
+        "files"
+    ]
+    assert entry["url"] == f"../../wheels/{IN_PLACE_WHEEL}"
+    assert entry["core-metadata"] == {
+        "sha256": hashlib.sha256(sidecar.read_bytes()).hexdigest()
+    }
+    assert not (out / "files").exists()
+    assert "warning" not in all_output(result)
+
+
+def test_cli_reports_an_unwritable_in_place_sidecar(tmp_path, monkeypatch):
+    no_network(monkeypatch)
+    cfg, out, wheel = in_place_config(tmp_path)
+    # a directory where the sidecar goes: the write fails for real
+    wheel.with_name(f"{IN_PLACE_WHEEL}.metadata").mkdir()
+    result = runner.invoke(app, ["index", "--config", str(cfg), "--out", str(out)])
+    assert result.exit_code == 1, all_output(result)
+    assert "error: writing metadata for a local file failed: " in all_output(result)
+    assert isinstance(result.exception, SystemExit), result.exception
+
+
+def refuses_before_doing_anything(tmp_path, monkeypatch, cfg, out):
+    """Run a build that must fail on its arguments alone; return its output."""
+    no_network(monkeypatch)
+    before = tree(tmp_path)
+    existed = out.exists()
+    ops = tmp_path / "ops"
+    result = runner.invoke(
+        app,
+        ["index", "--config", str(cfg), "--out", str(out), "--target-out", str(ops)],
+    )
+    assert result.exit_code == 1, all_output(result)
+    assert isinstance(result.exception, SystemExit), result.exception
+    # nothing written anywhere, not even the directories
+    assert tree(tmp_path) == before
+    assert out.exists() == existed
+    assert not ops.exists()
+    return all_output(result)
+
+
+@pytest.mark.parametrize("exists", [True, False], ids=["out-exists", "out-missing"])
+def test_cli_refuses_an_in_place_file_outside_the_output_directory(
+    tmp_path, monkeypatch, exists
+):
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    wheel = wheels / IN_PLACE_WHEEL
+    wheel.write_bytes(build_wheel_bytes())
+    cfg = config_file(tmp_path, "files: [{path: wheels, in_place: true}]\n")
+    out = tmp_path / "site"
+    if exists:
+        out.mkdir()
+    output = refuses_before_doing_anything(tmp_path, monkeypatch, cfg, out)
+    assert (
+        f"error: in-place file {wheels.resolve() / IN_PLACE_WHEEL} is not inside "
+        f"the output directory {out}"
+    ) in output.replace("\n", "")
+
+
+def test_cli_refuses_an_in_place_file_at_the_root_of_the_output_directory(
+    tmp_path, monkeypatch
+):
+    out = tmp_path / "site"
+    out.mkdir()
+    (out / IN_PLACE_WHEEL).write_bytes(build_wheel_bytes())
+    cfg = config_file(tmp_path, "files: [{path: site, in_place: true}]\n")
+    output = refuses_before_doing_anything(tmp_path, monkeypatch, cfg, out)
+    assert (
+        f"error: in-place file {out.resolve() / IN_PLACE_WHEEL} must be in a "
+        f"subdirectory of the output directory {out}"
+    ) in output.replace("\n", "")
+
+
+@pytest.mark.parametrize(
+    "directory, name",
+    [
+        ("simple/inplace", "simple"),
+        ("files/inplace", "files"),
+        ("files", "files"),
+        ("_assets/7", "_assets"),
+        # whatever its case: on a case-insensitive filesystem "Files" is the
+        # directory the build writes its copies to
+        ("Files/inplace", "files"),
+        ("SIMPLE/inplace", "simple"),
+        ("_Assets/7", "_assets"),
+    ],
+)
+def test_cli_refuses_an_in_place_file_in_a_reserved_directory(
+    tmp_path, monkeypatch, directory, name
+):
+    cfg, out, wheel = in_place_config(tmp_path, directory=directory)
+    output = refuses_before_doing_anything(tmp_path, monkeypatch, cfg, out)
+    assert (
+        f"error: in-place file {wheel.parent.resolve() / IN_PLACE_WHEEL} is inside "
+        f"the reserved '{name}/' directory of {out}"
+    ) in output.replace("\n", "")
+
+
+def test_cli_checks_in_place_locations_before_any_network_request(
+    tmp_path, monkeypatch
+):
+    # repositories are configured and a token given, so only the order of the
+    # checks keeps the stubs from being reached
+    cfg, out, wheel = in_place_config(
+        tmp_path, "repositories: [a/b, 'a/lib-*']\n", directory="files/x"
+    )
+    no_network(monkeypatch)
+    result = runner.invoke(
+        app, ["index", "--config", str(cfg), "--out", str(out), "--token", "x"]
+    )
+    assert result.exit_code == 1, all_output(result)
+    assert "is inside the reserved 'files/' directory" in all_output(result)
+    assert isinstance(result.exception, SystemExit), result.exception
+
+
+def test_cli_reserved_names_only_bind_the_first_component(tmp_path, monkeypatch):
+    no_network(monkeypatch)
+    cfg, out, wheel = in_place_config(tmp_path, directory="pkgs/files")
+    result = runner.invoke(app, ["index", "--config", str(cfg), "--out", str(out)])
+    assert result.exit_code == 0, all_output(result)
+    (entry,) = json.loads((out / "simple" / "inplace" / "index.json").read_text())[
+        "files"
+    ]
+    assert entry["url"] == f"../../pkgs/files/{IN_PLACE_WHEEL}"
+
+
+def test_cli_output_directory_filter_applies_to_copied_paths_only(
+    tmp_path, monkeypatch
+):
+    no_network(monkeypatch)
+    cfg, out, wheel = in_place_config(tmp_path, copied=True)
+    args = ["index", "--config", str(cfg), "--out", str(out)]
+    first = runner.invoke(app, args)
+    assert first.exit_code == 0, all_output(first)
+    assert "ignoring" not in all_output(first)
+    # now also list, to be copied, the copy that build left under files/
+    cfg.write_text(
+        'files: [dist, "site/files/**/*.whl", {path: site/wheels, in_place: true}]\n'
+    )
+    second = runner.invoke(app, args)
+    output = all_output(second)
+    assert second.exit_code == 0, output
+    assert (
+        f"warning: ignoring 1 file(s) under the output directory {out}; "
+        "they are copies written by an earlier build"
+    ) in output
+    assert "duplicate asset" not in output
+    # the in-place wheel is under the output directory too, and still indexed
+    (entry,) = json.loads((out / "simple" / "inplace" / "index.json").read_text())[
+        "files"
+    ]
+    assert entry["url"] == f"../../wheels/{IN_PLACE_WHEEL}"
+
+
+def in_place_target_run(tmp_path, monkeypatch, extra, **kwargs):
+    no_network(monkeypatch)
+    cfg, out, wheel = in_place_config(tmp_path, extra, **kwargs)
+    result = runner.invoke(
+        app,
+        [
+            "index",
+            "--config",
+            str(cfg),
+            "--out",
+            str(out),
+            "--target-out",
+            str(tmp_path / "ops"),
+        ],
+    )
+    return result, out, wheel
+
+
+def test_cli_redirect_nginx_gates_an_in_place_directory(tmp_path, monkeypatch):
+    result, out, wheel = in_place_target_run(
+        tmp_path, monkeypatch, "assets: redirect\ntarget: nginx\n", copied=True
+    )
+    assert result.exit_code == 0, all_output(result)
+    assert json.loads((out / "_assets" / "manifest.json").read_text())["assets"] == {}
+    assert wheel.with_name(f"{IN_PLACE_WHEEL}.metadata").is_file()
+    conf = (tmp_path / "ops" / "ghr-pypi.conf").read_text(encoding="utf-8")
+    assert "location ^~ /files/ {" in conf
+    assert "location ^~ /wheels/ {" in conf
+    assets_conf = (tmp_path / "ops" / "ghr-pypi-assets.conf").read_text(
+        encoding="utf-8"
+    )
+    assert IN_PLACE_WHEEL not in assets_conf
+
+
+UNGATEABLE = (
+    "error: in-place directory {!r} cannot be password-protected under "
+    "'assets: redirect'; use only letters, digits, '.', '_' and '-' in its path"
+)
+
+
+@pytest.mark.parametrize("target", ["nginx", "cloudflare", "static"])
+@pytest.mark.parametrize("directory", ["my wheels", "wheels/a+b", "a$b", "a;b", "a{b"])
+def test_cli_refuses_an_in_place_directory_a_redirect_build_cannot_gate(
+    tmp_path, monkeypatch, target, directory
+):
+    # refused on the arguments alone, for every target: the nginx target's
+    # own check only runs in emit, after the whole site has been written
+    cfg, out, wheel = in_place_config(
+        tmp_path, f"assets: redirect\ntarget: {target}\n", directory=directory
+    )
+    output = refuses_before_doing_anything(tmp_path, monkeypatch, cfg, out)
+    assert UNGATEABLE.format(directory) in output.replace("\n", "")
+    assert "not a path this target" not in output
+    assert "target failed" not in output
+
+
+def test_cli_refuses_an_ungateable_directory_the_index_lists_nothing_from(
+    tmp_path, monkeypatch
+):
+    cfg, out, wheel = in_place_config(
+        tmp_path,
+        'assets: redirect\ntarget: nginx\nexclude: {inplace: ["2.0"]}\n',
+        directory="my wheels",
+        copied=True,
+    )
+    output = refuses_before_doing_anything(tmp_path, monkeypatch, cfg, out)
+    assert UNGATEABLE.format("my wheels") in output.replace("\n", "")
+
+
+def test_cli_checks_gateable_directories_before_the_token(tmp_path, monkeypatch):
+    monkeypatch.delenv("GHR_PYPI_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    cfg, out, wheel = in_place_config(
+        tmp_path,
+        "repositories: [a/b]\nassets: redirect\ntarget: nginx\n",
+        directory="my wheels",
+    )
+    output = refuses_before_doing_anything(tmp_path, monkeypatch, cfg, out)
+    assert UNGATEABLE.format("my wheels") in output.replace("\n", "")
+    assert "provide --token" not in output
+
+
+@pytest.mark.parametrize("assets", ["link", "mirror"])
+def test_cli_judges_directory_names_under_redirect_only(tmp_path, monkeypatch, assets):
+    result, out, wheel = in_place_target_run(
+        tmp_path,
+        monkeypatch,
+        f"assets: {assets}\ntarget: nginx\n",
+        directory="my wheels",
+    )
+    assert result.exit_code == 0, all_output(result)
+    assert "cannot be password-protected" not in all_output(result)
+
+
+def test_cli_reports_a_target_that_refuses_the_site(tmp_path, monkeypatch):
+    # a target may still raise RedirectError from emit; it must not escape as
+    # a traceback or read as a failure of the target
+    class Refuses:
+        name = "refuses"
+
+        def emit(self, site):
+            raise index.RedirectError("this site cannot be served safely")
+
+    result = _target_run(tmp_path, monkeypatch, Refuses())
+    output = all_output(result)
+    assert result.exit_code == 1, output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert "error: this site cannot be served safely" in output
+    assert "target failed" not in output
+    assert "wrote index" not in output
+
+
+def seen_by_target(tmp_path, monkeypatch, cfg, out):
+    """Build ``cfg`` with a recording target; return (result, its SiteContext)."""
+    no_network(monkeypatch)
+    seen = []
+
+    class Recording:
+        name = "recording"
+        supports_redirect = True
+
+        def emit(self, site):
+            seen.append(site)
+            return ()
+
+    monkeypatch.setattr("ghr_pypi.cli.get_target", lambda name: Recording())
+    result = runner.invoke(
+        app,
+        [
+            "index",
+            "--config",
+            str(cfg),
+            "--out",
+            str(out),
+            "--target-out",
+            str(tmp_path / "ops"),
+        ],
+    )
+    return result, (seen[0] if seen else None)
+
+
+def test_cli_hands_targets_every_configured_in_place_directory(tmp_path, monkeypatch):
+    # sorted, unique, POSIX, and from the configuration: `kept` and `nested`
+    # are indexed, `dropped` holds only an excluded version
+    out = tmp_path / "site"
+    for directory, name in (
+        ("wheels/nested", "kept-2.0.tar.gz"),
+        ("wheels", "kept-1.0.tar.gz"),
+        ("wheels", "kept-3.0.tar.gz"),
+        ("dropped", "gone-1.0.tar.gz"),
+    ):
+        target = out.joinpath(*directory.split("/"))
+        target.mkdir(parents=True, exist_ok=True)
+        (target / name).write_bytes(b"x")
+    cfg = config_file(
+        tmp_path,
+        "files:\n"
+        "  - {path: site/wheels/nested, in_place: true}\n"
+        "  - {path: site/wheels, in_place: true}\n"
+        "  - {path: site/dropped, in_place: true}\n"
+        'exclude: {gone: ["1.0"]}\n',
+    )
+    result, site = seen_by_target(tmp_path, monkeypatch, cfg, out)
+    assert result.exit_code == 0, all_output(result)
+    assert list(site.projects) == ["kept"]
+    assert site.in_place_directories == ("dropped", "wheels", "wheels/nested")
+    assert isinstance(site.in_place_directories, tuple)
+
+
+def test_cli_hands_targets_no_in_place_directory_without_in_place_files(
+    tmp_path, monkeypatch
+):
+    result, site = seen_by_target(
+        tmp_path, monkeypatch, files_config(tmp_path), tmp_path / "site"
+    )
+    assert result.exit_code == 0, all_output(result)
+    assert site.in_place_directories == ()
+
+
+def nginx_conf(tmp_path):
+    return (tmp_path / "ops" / "ghr-pypi.conf").read_text(encoding="utf-8")
+
+
+def test_cli_redirect_nginx_gates_a_directory_whose_only_file_is_excluded(
+    tmp_path, monkeypatch
+):
+    # excluded from the index is not removed from the disk: the wheel is still
+    # in the served tree, so its directory still needs the gate
+    result, out, wheel = in_place_target_run(
+        tmp_path,
+        monkeypatch,
+        'assets: redirect\ntarget: nginx\nexclude: {inplace: ["2.0"]}\n',
+        copied=True,
+    )
+    assert result.exit_code == 0, all_output(result)
+    root = json.loads((out / "simple" / "index.json").read_text())
+    assert root["projects"] == [{"name": "mirrored"}]
+    assert wheel.is_file()
+    assert "location ^~ /wheels/ {" in nginx_conf(tmp_path)
+
+
+def test_cli_redirect_nginx_gates_a_directory_whose_file_lost_a_duplicate_contest(
+    tmp_path, monkeypatch
+):
+    no_network(monkeypatch)
+    out = tmp_path / "site"
+    for directory in (tmp_path / "dist", out / "private"):
+        directory.mkdir(parents=True)
+        (directory / LOCAL_WHEEL).write_bytes(build_wheel_bytes())
+    cfg = config_file(
+        tmp_path,
+        "files: [dist, {path: site/private, in_place: true}]\n"
+        "assets: redirect\ntarget: nginx\n",
+    )
+    result = runner.invoke(
+        app,
+        [
+            "index",
+            "--config",
+            str(cfg),
+            "--out",
+            str(out),
+            "--target-out",
+            str(tmp_path / "ops"),
+        ],
+    )
+    output = all_output(result)
+    assert result.exit_code == 0, output
+    assert f"duplicate asset {LOCAL_WHEEL} ignored" in output
+    # the copy won: the index links files/, and private/ is listed nowhere
+    (entry,) = json.loads((out / "simple" / "mirrored" / "index.json").read_text())[
+        "files"
+    ]
+    assert entry["url"] == f"../../files/mirrored/{LOCAL_WHEEL}"
+    assert (out / "private" / LOCAL_WHEEL).is_file()
+    assert "location ^~ /private/ {" in nginx_conf(tmp_path)
+
+
+def test_cli_redirect_nginx_gates_a_directory_whose_file_was_skipped(
+    tmp_path, monkeypatch
+):
+    # a name the index refuses to publish is still a file nginx would serve
+    cfg, out, wheel = in_place_config(tmp_path, copied=True)
+    skipped = out / "skipped"
+    skipped.mkdir()
+    (skipped / "-1.0.tar.gz").write_bytes(b"x")
+    cfg.write_text(
+        "files: [dist, {path: site/skipped, in_place: true}]\n"
+        "assets: redirect\ntarget: nginx\n"
+    )
+    no_network(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            "index",
+            "--config",
+            str(cfg),
+            "--out",
+            str(out),
+            "--target-out",
+            str(tmp_path / "ops"),
+        ],
+    )
+    output = all_output(result)
+    assert result.exit_code == 0, output
+    assert "warning: skipping file '-1.0.tar.gz'" in output
+    assert "location ^~ /skipped/ {" in nginx_conf(tmp_path)
+
+
+def test_cli_cloudflare_headers_for_an_in_place_only_build(tmp_path, monkeypatch):
+    result, out, wheel = in_place_target_run(
+        tmp_path, monkeypatch, "target: cloudflare\n"
+    )
+    assert result.exit_code == 0, all_output(result)
+    headers = (out / "_headers").read_text(encoding="utf-8")
+    # nothing is in files/, so nothing may be promised about it
+    assert "/files/" not in headers
+    assert "immutable" not in headers
+    assert "/wheels/*.metadata\n  Content-Type: application/octet-stream\n" in headers
+
+
+def test_cli_in_place_location_is_judged_on_resolved_paths(tmp_path, monkeypatch):
+    # --out spelled through a symlink, the config naming the real directory:
+    # one place on disk, so the file is inside the output directory
+    no_network(monkeypatch)
+    cfg, out, wheel = in_place_config(tmp_path)
+    link = tmp_path / "published"
+    try:
+        link.symlink_to(out, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    result = runner.invoke(app, ["index", "--config", str(cfg), "--out", str(link)])
+    assert result.exit_code == 0, all_output(result)
+    (entry,) = json.loads((out / "simple" / "inplace" / "index.json").read_text())[
+        "files"
+    ]
+    assert entry["url"] == f"../../wheels/{IN_PLACE_WHEEL}"
+    assert wheel.with_name(f"{IN_PLACE_WHEEL}.metadata").is_file()
+    assert not (out / "files").exists()
+
+
+def case_insensitive(directory):
+    """True when ``directory`` is on a filesystem that ignores case."""
+    probe = directory / "CaseProbe"
+    probe.mkdir()
+    try:
+        return (directory / "caseprobe").is_dir()
+    finally:
+        probe.rmdir()
+
+
+def keeps_the_typed_case(directory):
+    """True when resolving a path here keeps the case it was typed in.
+
+    A case-insensitive filesystem reaches ``REAL`` for ``real`` either way;
+    whether ``resolve()`` then reports the name on disk or the one typed
+    depends on the platform.
+    """
+    probe = directory / "caseprobe"
+    probe.mkdir()
+    try:
+        return (directory / "CASEPROBE").resolve().name == "CASEPROBE"
+    finally:
+        probe.rmdir()
+
+
+def test_cli_refuses_an_in_place_directory_typed_in_another_case(tmp_path, monkeypatch):
+    # the link would be built from the typed spelling and 404 on a
+    # case-sensitive host, and the gate would name a directory that is not there
+    if not case_insensitive(tmp_path) or not keeps_the_typed_case(tmp_path):
+        pytest.skip("needs a filesystem that reaches a path typed in another case")
+    cfg, out, wheel = in_place_config(tmp_path, directory="real/sub")
+    cfg.write_text("files: [{path: site/REAL/sub, in_place: true}]\n")
+    output = refuses_before_doing_anything(tmp_path, monkeypatch, cfg, out)
+    typed = out.resolve() / "REAL" / "sub" / IN_PLACE_WHEEL
+    actual = out.resolve() / "real" / "sub" / IN_PLACE_WHEEL
+    assert (
+        f"error: in-place file {typed} does not match the case of the path on "
+        f"disk ({actual})"
+    ) in output.replace("\n", "")
+
+
+def test_cli_refuses_an_in_place_file_named_in_another_case(tmp_path, monkeypatch):
+    # the leaf of a literal entry is never resolved, so it is as typed on
+    # every platform — and it is the filename the index would publish
+    if not case_insensitive(tmp_path):
+        pytest.skip("needs a case-insensitive filesystem")
+    cfg, out, wheel = in_place_config(tmp_path)
+    typed_name = IN_PLACE_WHEEL.replace("inplace", "INPLACE")
+    cfg.write_text(f"files: [{{path: site/wheels/{typed_name}, in_place: true}}]\n")
+    output = refuses_before_doing_anything(tmp_path, monkeypatch, cfg, out)
+    wheels = wheel.parent.resolve()
+    assert (
+        f"error: in-place file {wheels / typed_name} does not match the case of "
+        f"the path on disk ({wheels / IN_PLACE_WHEEL})"
+    ) in output.replace("\n", "")
+
+
+def test_cli_accepts_an_in_place_path_typed_as_it_is_on_disk(tmp_path, monkeypatch):
+    # mixed case that matches is not a mismatch, on any filesystem
+    no_network(monkeypatch)
+    cfg, out, wheel = in_place_config(tmp_path, directory="Wheels/Py3")
+    result = runner.invoke(app, ["index", "--config", str(cfg), "--out", str(out)])
+    assert result.exit_code == 0, all_output(result)
+    (entry,) = json.loads((out / "simple" / "inplace" / "index.json").read_text())[
+        "files"
+    ]
+    assert entry["url"] == f"../../Wheels/Py3/{IN_PLACE_WHEEL}"
+
+
+def test_cli_output_directory_typed_in_another_case_is_still_the_output_directory(
+    tmp_path, monkeypatch
+):
+    # --out and the config name one directory; how each spelled it must not
+    # read as "not inside", and must not change the links
+    if not case_insensitive(tmp_path):
+        pytest.skip("needs a case-insensitive filesystem")
+    no_network(monkeypatch)
+    cfg, out, wheel = in_place_config(tmp_path, copied=True)
+    typed = tmp_path / "SITE"
+    args = ["index", "--config", str(cfg), "--out", str(typed)]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, all_output(result)
+    (entry,) = json.loads((out / "simple" / "inplace" / "index.json").read_text())[
+        "files"
+    ]
+    assert entry["url"] == f"../../wheels/{IN_PLACE_WHEEL}"
+    # the filter for copied paths judges "under the output directory" the
+    # same way: the copy the first build left is ignored, not indexed
+    cfg.write_text(
+        'files: [dist, "site/files/**/*.whl", {path: site/wheels, in_place: true}]\n'
+    )
+    second = runner.invoke(app, args)
+    output = all_output(second)
+    assert second.exit_code == 0, output
+    assert (
+        f"warning: ignoring 1 file(s) under the output directory {typed}; "
+        "they are copies written by an earlier build"
+    ) in output
+    assert "duplicate asset" not in output
+
+
+FORGOTTEN = (
+    "warning: ignoring {} file(s) under the output directory {}; "
+    "to index files where they sit, list them with 'in_place: true'"
+)
+COPIES = (
+    "warning: ignoring {} file(s) under the output directory {}; "
+    "they are copies written by an earlier build"
+)
+
+
+def test_cli_names_in_place_when_ignoring_files_outside_the_copies(
+    tmp_path, monkeypatch
+):
+    # listed the ordinary way from inside --out: nothing an earlier build
+    # wrote, just an entry that needed `in_place: true`
+    no_network(monkeypatch)
+    cfg, out, wheel = in_place_config(tmp_path, copied=True)
+    cfg.write_text("files: [dist, site/wheels]\n")
+    result = runner.invoke(app, ["index", "--config", str(cfg), "--out", str(out)])
+    output = all_output(result)
+    assert result.exit_code == 0, output
+    assert FORGOTTEN.format(1, out) in output
+    assert "copies written by an earlier build" not in output
+    root = json.loads((out / "simple" / "index.json").read_text())
+    assert root["projects"] == [{"name": "mirrored"}]
+
+
+def test_cli_reports_both_kinds_of_ignored_file_in_one_build(tmp_path, monkeypatch):
+    no_network(monkeypatch)
+    cfg, out, wheel = in_place_config(tmp_path, copied=True)
+    second_wheel = wheel.with_name("inplace-3.0-py3-none-any.whl")
+    second_wheel.write_bytes(wheel.read_bytes())
+    args = ["index", "--config", str(cfg), "--out", str(out)]
+    first = runner.invoke(app, args)
+    assert first.exit_code == 0, all_output(first)
+    # the second build reaches the first one's copy and both in-place wheels,
+    # all three the ordinary way
+    cfg.write_text('files: [dist, "site/**/*.whl"]\n')
+    second = runner.invoke(app, args)
+    output = all_output(second)
+    assert second.exit_code == 0, output
+    assert COPIES.format(1, out) in output
+    assert FORGOTTEN.format(2, out) in output
+    assert output.index(COPIES.format(1, out)) < output.index(FORGOTTEN.format(2, out))
+
+
+def test_cli_recursive_glob_beside_an_in_place_directory(tmp_path, monkeypatch):
+    # the pattern rule 3 exists for: a glob that sweeps the whole tree, and
+    # an in-place entry for the part of it already in the site
+    no_network(monkeypatch)
+    cfg, out, wheel = in_place_config(tmp_path, copied=True)
+    cfg.write_text('files: ["**/*.whl", {path: site/wheels, in_place: true}]\n')
+    args = ["index", "--config", str(cfg), "--out", str(out)]
+    for build in range(2):
+        result = runner.invoke(app, args)
+        output = all_output(result)
+        assert result.exit_code == 0, output
+        assert "listed both" not in output
+        assert "in_place: true" not in output
+        (entry,) = json.loads((out / "simple" / "inplace" / "index.json").read_text())[
+            "files"
+        ]
+        assert entry["url"] == f"../../wheels/{IN_PLACE_WHEEL}"
+        assert not (out / "files" / "inplace").exists()
+        # only the second build finds copies the first one left
+        assert (COPIES.format(1, out) in output) == bool(build)
+
+
+def test_cli_warns_before_replacing_a_differing_in_place_sidecar(tmp_path, monkeypatch):
+    no_network(monkeypatch)
+    cfg, out, wheel = in_place_config(tmp_path)
+    sidecar = wheel.with_name(f"{IN_PLACE_WHEEL}.metadata")
+    sidecar.write_bytes(b"written by hand")
+    result = runner.invoke(app, ["index", "--config", str(cfg), "--out", str(out)])
+    output = all_output(result)
+    assert result.exit_code == 0, output
+    assert (
+        f"warning: wheels/{IN_PLACE_WHEEL}.metadata replaced: "
+        "it did not match the wheel's metadata"
+    ) in output
+    assert sidecar.read_bytes() == index.read_wheel_metadata(wheel)
+
+
+def in_place_cfg(*files):
+    return Config(files=tuple(files), files_in_place=frozenset(files))
+
+
+def test_in_place_case_check_reads_the_spelling_from_the_listing(tmp_path, monkeypatch):
+    # the check on its own, on any filesystem: a listing that spells the
+    # components another way is what a case-insensitive one would report
+    out = tmp_path / "site"
+    typed = out.resolve() / "REAL" / "Sub" / "PKG-1.0.tar.gz"
+    stored = {
+        out.resolve(): ["simple", "real"],
+        out.resolve() / "real": ["sub"],
+        out.resolve() / "real" / "sub": ["pkg-1.0.tar.gz"],
+    }
+    monkeypatch.setattr(cli.os, "listdir", lambda directory: stored[Path(directory)])
+    with pytest.raises(ConfigError) as raised:
+        cli._in_place_site_paths(in_place_cfg(typed), out)
+    actual = out.resolve() / "real" / "sub" / "pkg-1.0.tar.gz"
+    assert str(raised.value) == (
+        f"in-place file {typed} does not match the case of the path on disk ({actual})"
+    )
+
+
+def test_in_place_case_check_lists_each_directory_once(tmp_path, monkeypatch):
+    out, names = tmp_path / "site", [f"pkg-{n}.0.tar.gz" for n in range(1, 6)]
+    wheels = out / "wheels" / "sub"
+    wheels.mkdir(parents=True)
+    for name in names:
+        (wheels / name).write_bytes(b"x")
+    listed = []
+    real_listdir = os.listdir
+
+    def listdir(directory):
+        listed.append(Path(directory))
+        return real_listdir(directory)
+
+    monkeypatch.setattr(cli.os, "listdir", listdir)
+    cfg = in_place_cfg(*(wheels.resolve() / name for name in names))
+    located = cli._in_place_site_paths(cfg, out)
+    assert list(located.values()) == [f"wheels/sub/{name}" for name in names]
+    root = out.resolve()
+    assert sorted(listed) == [root, root / "wheels", root / "wheels" / "sub"]
+
+
+def test_in_place_case_check_accepts_what_it_cannot_list(tmp_path, monkeypatch):
+    # a directory may be entered without being listable; the file was found
+    # there, and nothing says its name is spelled any other way
+    out = tmp_path / "site"
+    file = out.resolve() / "wheels" / "pkg-1.0.tar.gz"
+
+    def denied(directory):
+        raise PermissionError(13, "Permission denied", str(directory))
+
+    monkeypatch.setattr(cli.os, "listdir", denied)
+    assert cli._in_place_site_paths(in_place_cfg(file), out) == {
+        file: "wheels/pkg-1.0.tar.gz"
+    }
+
+
+def test_in_place_case_check_leaves_a_name_the_listing_has_no_counterpart_for(
+    tmp_path, monkeypatch
+):
+    out = tmp_path / "site"
+    file = out.resolve() / "wheels" / "pkg-1.0.tar.gz"
+    monkeypatch.setattr(cli.os, "listdir", lambda directory: ["something-else"])
+    assert cli._in_place_site_paths(in_place_cfg(file), out) == {
+        file: "wheels/pkg-1.0.tar.gz"
+    }
+
+
+def test_a_file_above_the_output_directory_is_not_inside_it(tmp_path):
+    out = tmp_path / "a" / "b" / "site"
+    out.mkdir(parents=True)
+    file = tmp_path.resolve() / "pkg-1.0.tar.gz"
+    assert cli._site_relative(file, out.resolve(), {}) is None
+    with pytest.raises(ConfigError, match="is not inside the output directory"):
+        cli._in_place_site_paths(in_place_cfg(file), out)
