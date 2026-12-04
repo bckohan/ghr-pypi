@@ -44,7 +44,12 @@ import pytest
 
 from ghr_pypi import index
 from ghr_pypi.targets import get_target
-from tests.test_targets import context, redirect_projects, with_local
+from tests.test_targets import (
+    context,
+    redirect_projects,
+    with_in_place,
+    with_local,
+)
 
 # Module-level rather than a decorator per test: a decorator can be left off a
 # test added later, and that test would then error on a machine without nginx
@@ -80,6 +85,19 @@ SIDECAR = b"Metadata-Version: 2.1\nName: other\nVersion: 2.0\n"
 # copies into the site as an ordinary static file outside /_assets/.
 LOCAL = "/files/loc/loc-1.0-py3-none-any.whl"
 LOCAL_BYTES = b"a private wheel"
+
+# From with_in_place(): wheels the `files` key marks `in_place`, which the
+# build links where they already sit — outside /_assets/ and /files/ both.
+# Two directories, one nested in the other, so both location blocks are live.
+IN_PLACE_DIRECTORIES = ("wheels", "wheels/sub")
+IN_PLACE = "/wheels/inp-1.0-py3-none-any.whl"
+IN_PLACE_NESTED = "/wheels/sub/inp-2.0-py3-none-any.whl"
+IN_PLACE_BYTES = b"a private wheel, served where it sits"
+
+# An in-place directory the index lists nothing from: its one package is on
+# disk in the served tree, and in no project.
+UNINDEXED_DIRECTORY = "private"
+UNINDEXED = "/private/dropped-1.0-py3-none-any.whl"
 
 
 def projects_with_an_extracted_sidecar():
@@ -236,20 +254,71 @@ def live_with_a_leftover_file(tmp_path):
     nothing prunes it.
     """
     projects = projects_with_an_extracted_sidecar()
-    assert not index.has_local_files(projects)
+    assert not index.has_copied_files(projects)
     yield from _live(tmp_path, projects, leftover=True)
 
 
-def _live(tmp_path, projects, *, leftover=False):
-    site = context(tmp_path, assets="redirect", projects=projects)
+@pytest.fixture
+def live_with_in_place(tmp_path):
+    """``live``, for an index that also holds files served in place."""
+    projects = with_in_place(
+        projects_with_an_extracted_sidecar(), *IN_PLACE_DIRECTORIES
+    )
+    assert not index.has_copied_files(projects)
+    yield from _live(tmp_path, projects, in_place_directories=IN_PLACE_DIRECTORIES)
+
+
+@pytest.fixture
+def live_with_an_unindexed_in_place_directory(tmp_path):
+    """``live``, with an in-place directory none of whose files was indexed.
+
+    The projects hold NO in-place entry: every package the configuration
+    marks in place there was excluded, lost a duplicate-filename contest or
+    was skipped. The file is in the served tree all the same.
+    """
+    projects = projects_with_an_extracted_sidecar()
+    assert not any(index.is_in_place(e) for files in projects.values() for e in files)
+    yield from _live(
+        tmp_path,
+        projects,
+        in_place_directories=(UNINDEXED_DIRECTORY,),
+        unindexed=True,
+    )
+
+
+def _live(
+    tmp_path, projects, *, leftover=False, in_place_directories=(), unindexed=False
+):
+    site = context(
+        tmp_path,
+        assets="redirect",
+        projects=projects,
+        in_place_directories=in_place_directories,
+    )
     get_target("nginx").emit(site)
+
+    # a package the configuration marks in place and the index does not list
+    if unindexed:
+        dropped = site.out_dir / UNINDEXED.lstrip("/")
+        dropped.parent.mkdir(parents=True, exist_ok=True)
+        dropped.write_bytes(IN_PLACE_BYTES)
 
     # what `copy_local_files` leaves in the site tree — this build's, or with
     # `leftover` an earlier one's
-    if leftover or index.has_local_files(projects):
+    if leftover or index.has_copied_files(projects):
         local = site.out_dir / LOCAL.lstrip("/")
         local.parent.mkdir(parents=True, exist_ok=True)
         local.write_bytes(LOCAL_BYTES)
+
+    # what the user keeps in the site tree themselves, and the sidecar the
+    # build extracts beside each wheel
+    for files in projects.values():
+        for entry in files:
+            if index.is_in_place(entry):
+                in_place = site.out_dir / entry["site_path"]
+                in_place.parent.mkdir(parents=True, exist_ok=True)
+                in_place.write_bytes(IN_PLACE_BYTES)
+                index.metadata_path(in_place).write_bytes(SIDECAR)
 
     # what `missing_metadata: extract` leaves in the site tree
     sidecar = site.out_dir / EXTRACTED.lstrip("/")
@@ -542,4 +611,80 @@ def test_a_file_left_under_files_by_an_earlier_build_is_gated(
     served = fetch(live, LOCAL)
     assert served.status == 200, served
     assert served.body == LOCAL_BYTES
+    assert live.seen == []
+
+
+@pytest.mark.parametrize("path", [IN_PLACE, IN_PLACE_NESTED])
+def test_an_in_place_file_is_served_from_disk_behind_auth_basic(
+    live_with_in_place, path
+):
+    # An in-place package is linked where it already sits, in a directory
+    # neither the /_assets/ gate nor the /files/ gate covers. Without a block
+    # of its own it would be served to anyone.
+    live = live_with_in_place
+    refused = fetch(live, path, credentials=None)
+    assert refused.status == 401, refused
+    assert IN_PLACE_BYTES not in refused.body
+
+    wrong = fetch(live, path, credentials=("user", "not-pw"))
+    assert wrong.status == 401, wrong
+    assert IN_PLACE_BYTES not in wrong.body
+
+    served = fetch(live, path)
+    assert served.status == 200, served
+    assert served.body == IN_PLACE_BYTES
+
+    # a path with no file behind it is a 404, not a fall-through to anything
+    assert fetch(live, f"{path}.nope").status == 404
+    # never proxied: there is no GitHub asset behind a local file
+    assert live.seen == []
+    # ...and the redirector beside it still works
+    assert fetch(live, WHEEL).status == 302
+
+
+@pytest.mark.parametrize("path", [IN_PLACE, IN_PLACE_NESTED])
+def test_a_competing_regex_location_cannot_take_an_in_place_file(
+    live_with_in_place, path
+):
+    # The `^~` regression test for the in-place blocks. The fixture's server
+    # block contains `location ~ \.(whl|metadata)$ { }`, which matches both
+    # the wheel and its sidecar and which nginx prefers over a plain prefix
+    # location: drop the `^~` and that empty block serves both to anyone.
+    live = live_with_in_place
+    for target, content in ((path, IN_PLACE_BYTES), (f"{path}.metadata", SIDECAR)):
+        leak = fetch(live, target, credentials=None)
+        assert leak.status == 401, leak
+        assert content not in leak.body
+        # ...and the prefix location still serves, rather than merely winning
+        served = fetch(live, target)
+        assert served.status == 200, served
+        assert served.body == content
+
+
+def test_an_in_place_gate_does_not_swallow_the_rest_of_the_site(live_with_in_place):
+    # only the in-place directories are gated: a path beside them is the
+    # ordinary public 404 it would be without them, not a 401
+    assert fetch(live_with_in_place, "/wheelsx/nope", credentials=None).status == 404
+    assert fetch(live_with_in_place, "/wheels", credentials=None).status in (301, 404)
+
+
+def test_an_in_place_directory_with_no_indexed_file_is_still_gated(
+    live_with_an_unindexed_in_place_directory,
+):
+    # Excluding a package from the index does not take it off the disk. Gating
+    # only the directories the index still lists from would serve this one to
+    # anyone, and it ends in .whl, so the hostile regex neighbour would too.
+    live = live_with_an_unindexed_in_place_directory
+    refused = fetch(live, UNINDEXED, credentials=None)
+    assert refused.status == 401, refused
+    assert IN_PLACE_BYTES not in refused.body
+
+    wrong = fetch(live, UNINDEXED, credentials=("user", "not-pw"))
+    assert wrong.status == 401, wrong
+    assert IN_PLACE_BYTES not in wrong.body
+
+    # gated, not removed: the credentials still reach it
+    served = fetch(live, UNINDEXED)
+    assert served.status == 200, served
+    assert served.body == IN_PLACE_BYTES
     assert live.seen == []

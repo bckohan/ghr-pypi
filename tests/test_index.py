@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import urllib.error
+import urllib.parse
 import zipfile
 from pathlib import Path
 
@@ -1662,9 +1663,11 @@ def test_collect_local_file_entry(tmp_path):
         "source_repo": "",
         "yanked": False,
         "local_path": str(path),
+        "site_path": "",
     }
     assert index.is_local(entry)
-    assert index.has_local_files(projects)
+    assert not index.is_in_place(entry)
+    assert index.has_copied_files(projects)
 
 
 def test_github_entries_are_not_local():
@@ -1672,7 +1675,9 @@ def test_github_entries_are_not_local():
     entries = [entry for files in projects.values() for entry in files]
     assert entries
     assert all(entry["local_path"] == "" for entry in entries)
-    assert not index.has_local_files(projects)
+    assert all(entry["site_path"] == "" for entry in entries)
+    assert not any(index.is_in_place(entry) for entry in entries)
+    assert not index.has_copied_files(projects)
 
 
 def test_is_local_tolerates_an_entry_without_the_key():
@@ -1951,3 +1956,310 @@ def test_copy_local_files_is_silent_on_first_copy_and_identical_reuse(tmp_path, 
     assert capsys.readouterr().err == ""
     index.copy_local_files(projects, tmp_path / "site")
     assert capsys.readouterr().err == ""
+
+
+def in_place_site(tmp_path, *names, directory="wheels", payload=None):
+    """Write packages inside tmp_path/site and return (out, paths, mapping)."""
+    out = tmp_path / "site"
+    target = out.joinpath(*directory.split("/"))
+    target.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for name in names:
+        path = target / name
+        path.write_bytes(payload if payload is not None else build_wheel_bytes())
+        paths.append(path)
+    return out, paths, {path: f"{directory}/{path.name}" for path in paths}
+
+
+def snapshot(root):
+    """Every file under ``root`` with its bytes, keyed by POSIX relative path."""
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def test_collect_in_place_file_entry(tmp_path):
+    out, (path,), mapping = in_place_site(tmp_path, LOCAL_WHEEL)
+    projects = index.collect_projects([], files=[path], in_place=mapping)
+    (entry,) = projects["mirrored"]
+    assert entry["url"] == f"../../wheels/{LOCAL_WHEEL}"
+    assert entry["site_path"] == f"wheels/{LOCAL_WHEEL}"
+    assert entry["local_path"] == str(path)
+    assert entry["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert entry["size"] == path.stat().st_size
+    # in place is a kind of local, not an alternative to it
+    assert index.is_local(entry)
+    assert index.is_in_place(entry)
+
+
+def test_is_in_place_tolerates_an_entry_without_the_key():
+    assert not index.is_in_place(redirect_entry())
+
+
+def test_in_place_url_is_quoted_but_keeps_its_slashes(tmp_path):
+    out, (path,), mapping = in_place_site(
+        tmp_path, "pkg-1.0+local.tar.gz", directory="my wheels/a#b", payload=b"x"
+    )
+    projects = index.collect_projects([], files=[path], in_place=mapping)
+    (entry,) = projects["pkg"]
+    assert entry["site_path"] == "my wheels/a#b/pkg-1.0+local.tar.gz"
+    assert entry["url"] == "../../my%20wheels/a%23b/pkg-1.0%2Blocal.tar.gz"
+    # the link, resolved the way a client resolves it, is the file
+    page_dir = out / "simple" / "pkg"
+    assert (page_dir / urllib.parse.unquote(entry["url"])).resolve() == path.resolve()
+
+
+def test_in_place_mapping_applies_only_to_the_paths_it_names(tmp_path):
+    out, (inside,), mapping = in_place_site(tmp_path, "pkg-1.0.tar.gz", payload=b"x")
+    (copied,) = local_files(tmp_path, "pkg-2.0.tar.gz", payload=b"y")
+    projects = index.collect_projects([], files=[inside, copied], in_place=mapping)
+    first, second = projects["pkg"]
+    assert (first["url"], index.is_in_place(first)) == (
+        "../../wheels/pkg-1.0.tar.gz",
+        True,
+    )
+    assert (second["url"], index.is_in_place(second)) == (
+        "../../files/pkg/pkg-2.0.tar.gz",
+        False,
+    )
+    assert index.is_local(first) and index.is_local(second)
+
+
+def test_has_copied_files_means_copied_into_files(tmp_path):
+    # targets read it as "this build wrote to files/", which an in-place
+    # entry never does
+    out, paths, mapping = in_place_site(tmp_path, LOCAL_WHEEL)
+    projects = index.collect_projects([], files=paths, in_place=mapping)
+    assert not index.has_copied_files(projects)
+    (copied,) = local_files(tmp_path, "pkg-2.0.tar.gz", payload=b"y")
+    projects = index.collect_projects([], files=[*paths, copied], in_place=mapping)
+    assert index.has_copied_files(projects)
+
+
+def test_has_local_files_is_an_alias_of_has_copied_files(tmp_path):
+    # the earlier name, kept for targets written against it
+    out, paths, mapping = in_place_site(tmp_path, LOCAL_WHEEL)
+    projects = index.collect_projects([], files=paths, in_place=mapping)
+    assert index.has_local_files(projects) is False
+    (copied,) = local_files(tmp_path, "pkg-2.0.tar.gz", payload=b"y")
+    projects = index.collect_projects([], files=[*paths, copied], in_place=mapping)
+    assert index.has_local_files(projects) is True
+
+
+@pytest.mark.parametrize(
+    "path, quoted",
+    [
+        ("wheels/pkg-1.0.tar.gz", "wheels/pkg-1.0.tar.gz"),
+        (
+            "my wheels/a#b/pkg-1.0+local.tar.gz",
+            "my%20wheels/a%23b/pkg-1.0%2Blocal.tar.gz",
+        ),
+        ("a:b*c", "a%3Ab%2Ac"),
+        ("wh\u00e9els/x", "wh%C3%A9els/x"),
+    ],
+)
+def test_quote_site_path_keeps_slashes_and_quotes_the_rest(path, quoted):
+    assert index.quote_site_path(path) == quoted
+
+
+def test_in_place_files_share_the_local_rules(tmp_path, capsys):
+    out, paths, mapping = in_place_site(
+        tmp_path,
+        "pkg-1.0.tar.gz",
+        "pkg-2.0.tar.gz",
+        "pkg-3.0.tar.gz",
+        payload=b"x",
+    )
+    (duplicate,) = local_files(tmp_path, "pkg-3.0.tar.gz", payload=b"y")
+    filters = Filters(yanked={"pkg": {"2.0": "bad"}}, exclude={"pkg": ("1.0",)})
+    projects = index.collect_projects(
+        [], files=[*paths, duplicate], in_place=mapping, filters=filters
+    )
+    assert [(e["filename"], e["yanked"], e["site_path"]) for e in projects["pkg"]] == [
+        ("pkg-2.0.tar.gz", "bad", "wheels/pkg-2.0.tar.gz"),
+        ("pkg-3.0.tar.gz", False, "wheels/pkg-3.0.tar.gz"),
+    ]
+    assert f"duplicate asset pkg-3.0.tar.gz ignored ({duplicate})" in (
+        capsys.readouterr().err
+    )
+
+
+def test_copy_local_files_leaves_in_place_entries_where_they_are(
+    tmp_path, monkeypatch, capsys
+):
+    out, paths, mapping = in_place_site(tmp_path, LOCAL_WHEEL)
+    projects = index.collect_projects([], files=paths, in_place=mapping)
+    # a copy an earlier, copying build left behind: not this entry's business,
+    # so neither replaced nor warned about
+    stale = out / "files" / "mirrored" / LOCAL_WHEEL
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"left by an earlier build")
+    before = snapshot(out)
+
+    def explode(*args, **kwargs):
+        raise AssertionError("an in-place file must not be copied")
+
+    monkeypatch.setattr(index.shutil, "copyfile", explode)
+    index.copy_local_files(projects, out)
+    assert snapshot(out) == before
+    assert capsys.readouterr().err == ""
+
+
+def test_copy_local_files_copies_only_the_copied_half_of_a_mixed_build(tmp_path):
+    out, (inside,), mapping = in_place_site(tmp_path, "pkg-1.0.tar.gz", payload=b"x")
+    (copied,) = local_files(tmp_path, "pkg-2.0.tar.gz", payload=b"y")
+    projects = index.collect_projects([], files=[inside, copied], in_place=mapping)
+    index.copy_local_files(projects, out)
+    assert snapshot(out) == {
+        "files/pkg/pkg-2.0.tar.gz": b"y",
+        "wheels/pkg-1.0.tar.gz": b"x",
+    }
+
+
+def test_github_only_steps_skip_in_place_entries(tmp_path):
+    out, paths, mapping = in_place_site(tmp_path, LOCAL_WHEEL)
+    projects = index.collect_projects([], files=paths, in_place=mapping)
+    projects["demo"] = [redirect_entry(metadata_id="12", core_metadata=True)]
+    local = projects["mirrored"][0]
+    url = local["url"]
+    before = snapshot(out)
+
+    index.redirect_urls(projects)
+    assert local["url"] == url
+    index.extract_missing_metadata(projects, out, "tok", opener=exploding_opener)
+    manifest = json.loads(index.write_manifest(projects, out).read_text())
+    assert list(manifest["assets"]) == ["11"]
+    assert index.metadata_coverage(projects) == {"o/r": (0, 1)}
+    del projects["demo"]
+    index.mirror_files(projects, out, "tok", opener=exploding_opener)
+    assert local["url"] == url
+    assert {name for name in snapshot(out) if name not in before} == {
+        "_assets/manifest.json"
+    }
+
+
+@pytest.mark.parametrize("local_only", [True, False])
+def test_extract_metadata_writes_an_in_place_sidecar_beside_the_wheel(
+    tmp_path, capsys, local_only
+):
+    out, (path,), mapping = in_place_site(tmp_path, LOCAL_WHEEL, directory="a/wheels")
+    projects = index.collect_projects([], files=[path], in_place=mapping)
+    index.extract_metadata(projects, out, local_only=local_only)
+    sidecar = path.with_name(f"{LOCAL_WHEEL}.metadata")
+    payload = index.read_wheel_metadata(path)
+    assert sidecar.read_bytes() == payload
+    assert projects["mirrored"][0]["core_metadata"] == (
+        hashlib.sha256(payload).hexdigest()
+    )
+    # nothing for it anywhere else: the wheel is not under files/
+    assert sorted(snapshot(out)) == [
+        f"a/wheels/{LOCAL_WHEEL}",
+        f"a/wheels/{LOCAL_WHEEL}.metadata",
+    ]
+    assert capsys.readouterr().err == ""
+
+
+def test_extract_metadata_reads_each_wheel_where_its_entry_says(tmp_path):
+    out, (inside,), mapping = in_place_site(tmp_path, LOCAL_WHEEL)
+    other = "other-1.0-py3-none-any.whl"
+    (copied,) = local_files(tmp_path, other)
+    projects = index.collect_projects([], files=[inside, copied], in_place=mapping)
+    index.copy_local_files(projects, out)
+    index.extract_metadata(projects, out, local_only=True)
+    assert sorted(snapshot(out)) == [
+        f"files/other/{other}",
+        f"files/other/{other}.metadata",
+        f"wheels/{LOCAL_WHEEL}",
+        f"wheels/{LOCAL_WHEEL}.metadata",
+    ]
+    assert all(
+        isinstance(e["core_metadata"], str) for f in projects.values() for e in f
+    )
+
+
+def test_extract_metadata_leaves_an_identical_sidecar_untouched(
+    tmp_path, monkeypatch, capsys
+):
+    # the directory is the user's: a build that changes nothing writes nothing
+    out, (path,), mapping = in_place_site(tmp_path, LOCAL_WHEEL)
+    payload = index.read_wheel_metadata(path)
+    sidecar = path.with_name(f"{LOCAL_WHEEL}.metadata")
+    sidecar.write_bytes(payload)
+    os.utime(sidecar, (1_700_000_000, 1_700_000_000))
+    projects = index.collect_projects([], files=[path], in_place=mapping)
+
+    def explode(self, data):
+        raise AssertionError(f"{self} must not be rewritten")
+
+    monkeypatch.setattr(Path, "write_bytes", explode)
+    index.extract_metadata(projects, out, local_only=True)
+    assert sidecar.stat().st_mtime == 1_700_000_000
+    assert capsys.readouterr().err == ""
+    assert projects["mirrored"][0]["core_metadata"] == (
+        hashlib.sha256(payload).hexdigest()
+    )
+
+
+@pytest.mark.parametrize("local_only", [True, False])
+def test_extract_metadata_replaces_a_stale_in_place_sidecar(
+    tmp_path, capsys, local_only
+):
+    out, (path,), mapping = in_place_site(tmp_path, LOCAL_WHEEL, directory="a/wheels")
+    sidecar = path.with_name(f"{LOCAL_WHEEL}.metadata")
+    sidecar.write_bytes(b"from the wheel this filename used to be")
+    projects = index.collect_projects([], files=[path], in_place=mapping)
+    index.extract_metadata(projects, out, local_only=local_only)
+    payload = index.read_wheel_metadata(path)
+    assert sidecar.read_bytes() == payload
+    assert projects["mirrored"][0]["core_metadata"] == (
+        hashlib.sha256(payload).hexdigest()
+    )
+    # the directory is the user's, so replacing a file in it is said out loud
+    assert capsys.readouterr().err == (
+        f"warning: a/wheels/{LOCAL_WHEEL}.metadata replaced: "
+        "it did not match the wheel's metadata\n"
+    )
+
+
+def test_extract_metadata_warns_before_it_replaces_an_in_place_sidecar(
+    tmp_path, monkeypatch, capsys
+):
+    # warned first: if the write then fails, the user still knows which file
+    out, (path,), mapping = in_place_site(tmp_path, LOCAL_WHEEL)
+    sidecar = path.with_name(f"{LOCAL_WHEEL}.metadata")
+    sidecar.write_bytes(b"stale")
+    projects = index.collect_projects([], files=[path], in_place=mapping)
+
+    def full(self, data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "write_bytes", full)
+    with pytest.raises(OSError, match="disk full"):
+        index.extract_metadata(projects, out, local_only=True)
+    assert "metadata replaced: it did not match" in capsys.readouterr().err
+
+
+def test_extract_metadata_replaces_a_copied_sidecar_without_comment(tmp_path, capsys):
+    # files/ is the build's own tree: a sidecar there is one it wrote earlier
+    (copied,) = local_files(tmp_path, LOCAL_WHEEL)
+    out = tmp_path / "site"
+    projects = index.collect_projects([], files=[copied])
+    index.copy_local_files(projects, out)
+    sidecar = out / "files" / "mirrored" / f"{LOCAL_WHEEL}.metadata"
+    sidecar.write_bytes(b"from an earlier build")
+    index.extract_metadata(projects, out, local_only=True)
+    assert sidecar.read_bytes() == index.read_wheel_metadata(copied)
+    assert capsys.readouterr().err == ""
+
+
+def test_extract_metadata_warns_about_an_unreadable_in_place_wheel(tmp_path, capsys):
+    out, (path,), mapping = in_place_site(tmp_path, LOCAL_WHEEL, payload=b"not a zip")
+    projects = index.collect_projects([], files=[path], in_place=mapping)
+    index.extract_metadata(projects, out, local_only=True)
+    assert projects["mirrored"][0]["core_metadata"] is False
+    assert not path.with_name(f"{LOCAL_WHEEL}.metadata").exists()
+    assert f"warning: cannot extract metadata from {LOCAL_WHEEL}" in (
+        capsys.readouterr().err
+    )

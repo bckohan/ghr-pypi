@@ -2,15 +2,17 @@
 
 import http.client
 import os
+import posixpath
 import re
 import ssl
+import unicodedata
 import urllib.error
 import zipfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from fnmatch import fnmatchcase
 from importlib import resources
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Annotated
 
 import typer
@@ -119,6 +121,202 @@ def _resolve_config(
             # necessarily the one serving the site.
             url = index.pages_url(repositories[0])
     return replace(cfg, repositories=repositories, url=url)
+
+
+# What the build itself writes at the top of the output directory. A package
+# served in place from one of these would sit among pages, copies or redirect
+# sidecars that the build — and each target's rules for that tree — owns.
+_RESERVED_DIRECTORIES = ("simple", "files", "_assets")
+
+
+def _site_relative(
+    file: Path, root: Path, aliases: dict[Path, bool]
+) -> PurePath | None:
+    """Return ``file`` relative to the output directory, or None when outside it.
+
+    Both paths are resolved, and that is not the same as spelled alike: on a
+    case-insensitive filesystem ``resolve()`` keeps the case each was typed
+    in, so ``--out SITE`` and a config naming ``site/wheels`` are one
+    directory that no comparison of the strings finds. With every link
+    already resolved away, the same directory spelled differently still has
+    the same number of components, so the file's ancestor at that depth is
+    the only candidate — and whether it *is* the output directory is asked of
+    the filesystem. ``aliases`` caches the answer per ancestor.
+
+    A missing ``root`` needs no special case: nothing is the same file as a
+    directory that does not exist, and no existing file is inside one.
+    """
+    if file.is_relative_to(root):
+        return file.relative_to(root)
+    depth = len(root.parts)
+    if len(file.parts) <= depth:
+        return None
+    ancestor = Path(*file.parts[:depth])
+    if ancestor not in aliases:
+        try:
+            aliases[ancestor] = os.path.samefile(ancestor, root)
+        except OSError:
+            aliases[ancestor] = False
+    return PurePath(*file.parts[depth:]) if aliases[ancestor] else None
+
+
+def _fold(name: str) -> str:
+    """Return ``name`` as a case- and normalization-insensitive filesystem sees it."""
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _on_disk(
+    root: Path, relative: PurePath, listings: dict[Path, list[str] | None]
+) -> PurePath:
+    """Return ``relative`` with each component spelled as it is on disk.
+
+    Walks down from ``root``, looking each component up in the listing of its
+    parent: the listing is the one thing that reports the stored name rather
+    than echoing the one asked for. ``listings`` caches it per directory —
+    in-place files come by the directory.
+
+    A component the listing cannot settle is returned as typed: a directory
+    that may be entered but not listed, or a name with no counterpart there
+    under any folding this knows.
+    """
+    directory = root
+    parts = []
+    for part in relative.parts:
+        if directory not in listings:
+            try:
+                listings[directory] = os.listdir(directory)
+            except OSError:
+                listings[directory] = None
+        names = listings[directory]
+        if names is not None and part not in names:
+            folded = _fold(part)
+            part = next((name for name in names if _fold(name) == folded), part)
+        parts.append(part)
+        directory = directory / part
+    return PurePath(*parts)
+
+
+def _in_place_site_paths(cfg: Config, out: Path) -> dict[Path, str]:
+    """Map each in-place file to its POSIX path relative to the site root.
+
+    Every configured in-place file is a key, whatever becomes of it later:
+    one that is excluded or loses a duplicate contest is still in the served
+    tree, which is what the directories derived from this mapping are for.
+
+    Raises ``ConfigError`` for one that cannot be served where it sits. The
+    config loader cannot make this check — it does not know ``--out`` — and
+    it needs nothing but the arguments, so it belongs before any request.
+
+    Paths are compared resolved: ``Config.files`` already is, and ``out`` is
+    whatever the user typed. See :func:`_site_relative` for what that does and
+    does not settle.
+    """
+    root = out.resolve()
+    located: dict[Path, str] = {}
+    aliases: dict[Path, bool] = {}
+    listings: dict[Path, list[str] | None] = {}
+    for file in cfg.files:
+        if file not in cfg.files_in_place:
+            continue
+        relative = _site_relative(file, root, aliases)
+        if relative is None:
+            raise ConfigError(
+                f"in-place file {file} is not inside the output directory {out}"
+            )
+        if len(relative.parts) < 2:
+            raise ConfigError(
+                f"in-place file {file} must be in a subdirectory of the output "
+                f"directory {out}"
+            )
+        for name in _RESERVED_DIRECTORIES:
+            # casefolded: on a case-insensitive filesystem "Files" is files/
+            if relative.parts[0].casefold() == name:
+                raise ConfigError(
+                    f"in-place file {file} is inside the reserved '{name}/' "
+                    f"directory of {out}"
+                )
+        # The relative path becomes the link and the directory a target
+        # gates, both of which a case-sensitive host takes literally. Where
+        # the filesystem let the file be reached under another spelling, the
+        # link would 404 there and the gate would name a directory that does
+        # not exist. Refused rather than corrected: the filename is part of
+        # it, and the index must publish the name the user wrote or none.
+        actual = _on_disk(root, relative, listings)
+        if actual != relative:
+            # shown under the file's own spelling of the output directory, so
+            # the two paths differ only where the mismatch is
+            spelled = Path(*file.parts[: -len(relative.parts)]) / actual
+            raise ConfigError(
+                f"in-place file {file} does not match the case of the path on "
+                f"disk ({spelled})"
+            )
+        located[file] = relative.as_posix()
+    return located
+
+
+def _in_place_directories(in_place: Mapping[Path, str]) -> tuple[str, ...]:
+    """Return the sorted, unique site-relative directories of ``in_place``.
+
+    From the mapping of every *configured* in-place file, not from what the
+    index ends up listing: this is what a target gates, and a package dropped
+    from the index is still on disk.
+    """
+    return tuple(sorted({posixpath.dirname(path) for path in in_place.values()}))
+
+
+# What a directory may be called for a target to put credentials in front of
+# it. A gate is written into a host's own configuration syntax — an nginx
+# location prefix is unquoted — where a space, a quote, a brace or a `;` in a
+# name the user chose ends the rule or starts another. The rule belongs to the
+# mode rather than to one target, so that it is settled from the arguments,
+# before anything is fetched or written, and holds for a target that has not
+# been written yet. The nginx target checks again for itself.
+_GATEABLE_DIRECTORY = re.compile(r"[A-Za-z0-9._/-]+")
+
+
+def _check_gateable(directories: Iterable[str]) -> None:
+    """Raise ``ConfigError`` for an in-place directory no gate can safely name."""
+    for directory in directories:
+        if not _GATEABLE_DIRECTORY.fullmatch(directory):
+            raise ConfigError(
+                f"in-place directory {directory!r} cannot be password-protected "
+                "under 'assets: redirect'; use only letters, digits, '.', '_' "
+                "and '-' in its path"
+            )
+
+
+def _copied_sources(
+    cfg: Config, out: Path, in_place: Mapping[Path, str]
+) -> tuple[tuple[Path, ...], int, int]:
+    """Return the ``files`` paths to index, and how many were left out, by kind.
+
+    A path to be copied that is already under the output directory is left
+    out. A recursive glob beside the output directory matches the copies an
+    earlier build wrote under ``files/``; indexed, they would shadow their own
+    sources — a deleted package would live on and a rebuilt one stay stale.
+    Those are the first count. Anything else under the output directory is the
+    second: not a copy of anything, most likely packages meant to be served
+    where they sit by an entry that does not say so.
+
+    In-place files are under the output directory by definition and are kept.
+    (``out`` need not exist yet; ``resolve()`` does not require it to.)
+    """
+    root = out.resolve()
+    aliases: dict[Path, bool] = {}
+    kept = []
+    copies = elsewhere = 0
+    for path in cfg.files:
+        if (
+            path in in_place
+            or (relative := _site_relative(path, root, aliases)) is None
+        ):
+            kept.append(path)
+        # casefolded for the reason the reserved names are
+        elif relative.parts[0].casefold() == "files":
+            copies += 1
+        else:
+            elsewhere += 1
+    return tuple(kept), copies, elsewhere
 
 
 def _expand_patterns(
@@ -280,6 +478,14 @@ def build_index(
             env_repo=os.environ.get("GITHUB_REPOSITORY"),
             target=target,
         )
+        # here, with the rest of the configuration: knowable from the
+        # arguments alone, so before any request and before anything is written
+        in_place = _in_place_site_paths(cfg, out)
+        in_place_directories = _in_place_directories(in_place)
+        if cfg.assets == "redirect":
+            # the one mode whose packages are private, so the one in which
+            # each of these directories has to be put behind credentials
+            _check_gateable(in_place_directories)
     except ConfigError as error:
         typer.echo(f"error: {error}", err=True)
         raise typer.Exit(1) from error
@@ -374,16 +580,20 @@ def build_index(
     except (*_NETWORK_ERRORS, index.PaginationError) as error:
         typer.echo(f"error: GitHub API request for {current} failed: {error}", err=True)
         raise typer.Exit(1) from error
-    # A recursive glob beside the output directory matches the copies an
-    # earlier build wrote under files/. Indexed, they would shadow their own
-    # sources: a deleted package would live on and a rebuilt one stay stale.
-    # (out need not exist yet; resolve() does not require it to.)
-    site = out.resolve()
-    local_files = tuple(path for path in cfg.files if not path.is_relative_to(site))
-    if ignored := len(cfg.files) - len(local_files):
+    local_files, copies, elsewhere = _copied_sources(cfg, out, in_place)
+    if copies:
         typer.echo(
-            f"warning: ignoring {ignored} file(s) under the output directory {out}; "
+            f"warning: ignoring {copies} file(s) under the output directory {out}; "
             "they are copies written by an earlier build",
+            err=True,
+        )
+    if elsewhere:
+        # not copies of anything: saying they were would send the user looking
+        # for a build that never ran, when the entry only needs marking
+        typer.echo(
+            f"warning: ignoring {elsewhere} file(s) under the output directory "
+            f"{out}; to index files where they sit, list them with "
+            "'in_place: true'",
             err=True,
         )
     try:
@@ -397,6 +607,7 @@ def build_index(
             filters=cfg.filters,
             files=local_files,
             files_first=cfg.files_first,
+            in_place=in_place,
         )
     except _NETWORK_ERRORS as error:
         typer.echo(f"error: downloading a release asset failed: {error}", err=True)
@@ -422,8 +633,9 @@ def build_index(
         typer.echo(f"error: copying a local file failed: {error}", err=True)
         raise typer.Exit(1) from error
     if cfg.metadata and cfg.assets != "mirror":
-        # mirror mode's own extraction below already covers files/; the other
-        # modes have nothing there but the local files just copied
+        # mirror mode's own extraction below already covers every wheel the
+        # site serves; the other modes serve none but the local ones — just
+        # copied into files/, or in place
         try:
             index.extract_metadata(projects, out, local_only=True)
         except OSError as error:
@@ -491,6 +703,7 @@ def build_index(
                 formats=cfg.formats,
                 auth=cfg.auth,
                 gate_repository=cfg.gate_repository,
+                in_place_directories=in_place_directories,
             )
         )
         if isinstance(result, (str, bytes)) or not isinstance(result, Iterable):
@@ -508,6 +721,12 @@ def build_index(
         # yields as it writes would otherwise defer every write past this
         # except clause and fail after the build reported success
         written = list(result)
+    except index.RedirectError as error:
+        # a target refusing something it cannot serve safely. A verdict on
+        # the configuration, so it reads like the other RedirectErrors above
+        # rather than as a failure of the target
+        typer.echo(f"error: {error}", err=True)
+        raise typer.Exit(1) from error
     except OSError as error:
         typer.echo(f"error: {cfg.target} target failed: {error}", err=True)
         raise typer.Exit(1) from error

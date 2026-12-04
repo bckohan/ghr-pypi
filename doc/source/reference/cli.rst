@@ -477,8 +477,10 @@ Exit codes
        ``<out>/files/`` as it is downloaded, so a mirroring failure leaves the files fetched
        so far — reused, not re-downloaded, by the next run. Under ``assets: redirect`` with
        ``missing_metadata: extract`` each extracted sidecar lands in ``<out>/_assets/`` the
-       same way. And the two target failures below
-       happen after the whole site is written, leaving a complete index.
+       same way. And the three target failures below
+       happen after the whole site is written, leaving a complete index. Separately, a
+       :pep:`658` sidecar written beside a wheel served
+       :ref:`in place <config-files-in-place>` stays where it was written.
        ``extract-meta`` has written no
        sidecars if the failure was a read; if a write failed, the sidecars written before
        it remain. ``webhook`` has written nothing if ``--index-repo`` was rejected, and
@@ -550,6 +552,63 @@ The checks below run in this order; the first one that fails ends the run.
 ``error: provide REPO..., set GITHUB_REPOSITORY, or use --config``
    No repositories were resolved from any source.
 
+``error: <in-place location message>``
+   A file from a :ref:`config-files` entry marked ``in_place: true`` is somewhere it cannot
+   be served from. This is the half of that entry's validation the config file cannot do,
+   because it does not know ``--out``; it runs as soon as the configuration is resolved —
+   after every message above, and before the token check below, the target checks, any
+   network request and any write. The in-place files are examined in the order
+   ``files`` resolved them, each against the four rules in turn, and the first failure
+   ends the run. ``<file>`` is the resolved absolute path; ``<out>`` is ``--out`` as it was
+   given. The messages, in the order each file is checked:
+
+   ``in-place file <file> is not inside the output directory <out>``
+      The file is outside ``--out``. Paths are compared fully resolved, so a directory
+      inside ``--out`` that is a symlink to somewhere else lands here too. Usually the entry
+      and ``--out`` simply disagree: ``path`` is relative to the config file, ``--out`` to
+      the working directory. Letter case alone never causes it: where the filesystem
+      ignores case, ``--out SITE`` and an entry under ``site/`` are recognised as one
+      directory.
+
+   ``in-place file <file> must be in a subdirectory of the output directory <out>``
+      The file sits directly at the root of ``--out``, beside the landing page. Move it
+      into a directory of its own.
+
+   ``in-place file <file> is inside the reserved '<name>/' directory of <out>``
+      The file's top-level directory under ``--out`` is ``simple``, ``files`` or
+      ``_assets`` — a tree the build itself writes, and that each target has its own rules
+      for. The comparison ignores case, and ``<name>`` is printed in its canonical lower
+      case whatever the directory is actually called: ``Files/`` is reported as
+      ``'files/'``. Only the first component is reserved.
+
+   ``in-place file <file> does not match the case of the path on disk (<actual>)``
+      On a filesystem that ignores case the entry reached the file under a spelling other
+      than the stored one — ``site/REAL/pkg-1.0.tar.gz`` for a directory named ``real``, or
+      a filename typed in the wrong case. The file's path below ``--out`` becomes its link
+      in the index, and the directory a target gates, and a case-sensitive host takes both
+      literally: the link would 404 there. Each component from ``--out`` down is looked up
+      in the listing of its parent, and ``<actual>`` is the file's path with those
+      components as the listing spells them. It is refused rather than corrected, because
+      the filename is among them. Write the entry as ``<actual>`` has it. How ``--out``
+      itself is spelled is not checked — it is no part of any link.
+
+   See :ref:`config-files-in-place`.
+
+``error: in-place directory '<directory>' cannot be password-protected under 'assets: redirect'; use only letters, digits, '.', '_' and '-' in its path``
+   :ref:`config-assets` is ``redirect`` and a directory holding
+   :ref:`in-place files <config-files-in-place>` has a character in its path that a gate
+   cannot safely carry. Under this mode every such directory has to be put behind the
+   index's credentials, which means writing its name into the host's own configuration —
+   an nginx ``location`` prefix is unquoted, so a space ends it and a ``;`` or a brace
+   starts something else. The site-relative path must match ``[A-Za-z0-9._/-]+`` in full;
+   ``<directory>`` is that path, printed as a Python ``repr``. The rule belongs to the mode,
+   not to a target: it is applied whichever target is selected, to every directory the
+   configuration lists in place — including one none of whose files will reach the index —
+   and only under ``redirect``. Checked once every in-place file has passed the four
+   location rules above, in sorted order of directory, and still before the token check,
+   the target checks, any network request and any write: nothing is left under ``--out``
+   or ``--target-out``. Rename the directory.
+
 ``error: provide --token or set GHR_PYPI_TOKEN``
    No token was supplied, or the value was empty (``GITHUB_TOKEN`` is also read, as a
    fallback), and the build has repositories to read. Checked once the configuration is
@@ -567,8 +626,8 @@ The checks below run in this order; the first one that fails ends the run.
 ``error: target '...' cannot serve 'assets: redirect'; targets that can: ...``
    :ref:`config-assets` is ``redirect`` and the selected target does not provide a
    redirector, so nothing on the host would answer the ``_assets/`` paths the index would
-   link to. Every target that *can* is listed, sorted — of the built-ins that is
-   ``cloudflare``, plus any plugin declaring the same. The capability is an optional
+   link to. Every target that *can* is listed, sorted — of the built-ins those are
+   ``cloudflare`` and ``nginx``, plus any plugin declaring the same. The capability is an optional
    attribute rather than part of the target protocol, so a target written before the mode
    existed is simply refused it; see :ref:`targets-redirect`. Raised immediately after the
    target name resolves, before the first network request.
@@ -622,7 +681,9 @@ The checks below run in this order; the first one that fails ends the run.
 ``error: writing package metadata failed: <reason>``
    Under ``assets: mirror``, a :pep:`658` sidecar could not be written beside a wheel in
    ``<out>/files/`` — the output directory is not writable or is full, or something that is
-   not a file already sits at ``<wheel>.metadata``.
+   not a file already sits at ``<wheel>.metadata``. Under this mode it is also the message
+   for a sidecar that could not be written beside a wheel served
+   :ref:`in place <config-files-in-place>`.
 
 ``error: reading a local file failed: <path>: <reason>``
    A file from :ref:`config-files` could not be read while it was being collected — it was
@@ -651,7 +712,10 @@ The checks below run in this order; the first one that fails ends the run.
 
 ``error: writing metadata for a local file failed: <reason>``
    The :pep:`658` sidecar beside a copied local wheel could not be written into
-   ``<out>/files/``. Checked after the local files have been copied.
+   ``<out>/files/`` — or, for a wheel served :ref:`in place <config-files-in-place>`, into
+   the wheel's own directory, which the build must be able to write to whenever
+   :ref:`config-metadata` is on. Checked after the local files have been copied. Under
+   ``assets: mirror`` the same failure is reported by the message above instead.
 
 ``error: <mirroring message>``
    A mirrored download failed verification. The messages are ``<file>: unsafe path``,
@@ -689,6 +753,17 @@ The checks below run in this order; the first one that fails ends the run.
    A wheel whose metadata cannot be *read* is not one of these — it warns and is advertised
    without metadata, exactly as under mirroring.
 
+``error: <target refusal>``
+   The target declined to describe this site, by raising ``RedirectError`` from ``emit``.
+   The message is the target's own and is printed after ``error:`` with nothing added — not
+   wrapped as ``<target> target failed``, because it is a verdict on the configuration
+   rather than a failure of the target. No built-in target reaches this through the command
+   line: the one refusal ``nginx`` can make from ``emit``, of an in-place directory it
+   cannot name in a ``location``, is made earlier and for every target by the
+   ``cannot be password-protected`` check above. It is here for third-party targets, which
+   may have limits of their own. Like the two failures below, it happens after the site is
+   written, so ``--out`` holds a complete index.
+
 ``error: <target> target failed: <reason>``
    The target raised an ``OSError`` while writing — an unwritable directory, a full disk, a
    path that is already a directory. Targets run **after** the site is on disk, against the
@@ -715,15 +790,33 @@ under ``missing_digest: omit``, wheels whose core metadata could not be extracte
 per-repository :pep:`658` metadata coverage report. They are worth reading in CI logs — an
 index can be published successfully and still be missing what you expected.
 
-Two more concern local :ref:`config-files` only, and both are described there:
+Four more concern local :ref:`config-files` only, and all are described there:
 
 ``warning: ignoring N file(s) under the output directory <out>; they are copies written by an earlier build``
-   ``files`` entries matched paths inside ``--out``. They are dropped before anything is
-   collected, and reported in this one line, ahead of every other warning.
+   ``files`` entries that copy matched paths under ``<out>/files/`` (in any letter case).
+   They are dropped before anything is collected, and reported in this one line, ahead of
+   every other warning. Files from an ``in_place: true`` entry are never counted, here or
+   in the next line.
+
+``warning: ignoring N file(s) under the output directory <out>; to index files where they sit, list them with 'in_place: true'``
+   ``files`` entries that copy matched paths inside ``--out`` but outside its ``files/``
+   tree. They are dropped at the same point and for a different reason — they are not
+   copies of anything, and copying them would be from the site into the site — so they are
+   counted separately and the line says what was probably meant. It follows the line above
+   when one build prints both.
 
 ``warning: skipping file '<name>': <reason>``
    A local file's name cannot be published. ``<reason>`` is ``package filenames may contain
    only letters, digits, '.', '_', '+' and '-'`` or ``it has no project name``.
+
+``warning: <site path>.metadata replaced: it did not match the wheel's metadata``
+   A :pep:`658` sidecar already beside a wheel served
+   :ref:`in place <config-files-in-place>` held something other than the wheel's metadata,
+   and is about to be overwritten with it. ``<site path>`` is the wheel's path relative to
+   ``--out``, with ``/`` separators — ``wheels/demo_lib-1.0-py3-none-any.whl``. Printed
+   before the write, because the directory is yours; an identical sidecar is left alone and
+   says nothing, as does a sidecar being written for the first time. A copy under
+   ``<out>/files/`` has its sidecar replaced silently — that tree is the build's own.
 
 Pattern expansion also reports on stderr, without the ``warning:`` prefix, because it is
 progress rather than a diagnostic — one ``expanded '<pattern>' to N repositories`` line per

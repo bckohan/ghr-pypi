@@ -84,16 +84,60 @@ sails past both mypy and pyright — see `Type-check it`_ below.
 :class:`~ghr_pypi.targets.SiteContext` also carries ``projects``, ``title``, ``index_url``,
 ``assets`` and ``formats``, so a target can vary what it emits with what was built — the
 built-in ``cloudflare`` target only writes its ``/files/*`` rules when ``site.assets`` is
-``"mirror"`` or the build indexed local :ref:`config-files`
-(``ghr_pypi.index.has_local_files(site.projects)``). Treat ``projects`` as read-only; a
+``"mirror"`` or the build copied local :ref:`config-files` into ``files/``
+(``ghr_pypi.index.has_copied_files(site.projects)``). Treat ``projects`` as read-only; a
 target that edited it would change what
 every later reader sees, including an index that is already on disk.
+
+Packages are not only under ``files/``. A local file whose entry is marked
+:ref:`in_place <config-files-in-place>` is served from wherever it already sat inside
+``out_dir``, and nothing is copied for it. Three things describe those, and
+``has_copied_files`` deliberately does not — it means "files were copied into ``files/``",
+and is false for a build whose local files are all in place. (It was called
+``has_local_files`` before in-place files existed, and that name still works.)
+
+``is_in_place(entry)``
+   True for such an entry. It is also ``is_local``: in place narrows local.
+
+``entry["site_path"]``
+   Where the file is, as a POSIX path relative to the site root —
+   ``wheels/foo-1.0-py3-none-any.whl`` — and empty for every other entry. It is not
+   URL-encoded; the index link is. Use ``is_in_place`` to ask the question and this to read
+   the answer.
+
+``site.in_place_directories``
+   The sorted, unique directories the configuration serves packages from in place, as
+   site-relative POSIX paths without leading or trailing slashes (``wheels``,
+   ``wheels/sub``). Whatever your target does for ``/files/`` and ``/_assets/``, consider it
+   for each of these — a content type for ``.metadata``, say. Do not give them an immutable
+   cache policy: unlike a copy under ``files/``, an in-place file can change where it sits.
+   The paths are not URL-encoded; ``ghr_pypi.index.quote_site_path`` encodes one exactly as
+   the index links do, for a rule that is matched against a request path.
+
+   This is the list to act on, and it is *not* something to work out from ``projects``. A
+   package that is excluded, loses a duplicate-filename contest or is skipped for its name
+   never becomes an entry, and it is still a file in the directory — so a directory can be
+   here while no entry's ``site_path`` points into it.
 
 A target that sets ``supports_redirect = True`` must protect ``/files/`` as well as
 ``/_assets/``. Under ``assets: redirect`` the site can contain private packages there — local
 :ref:`config-files` are copied into the site rather than redirected, and an output directory
 kept between builds is never pruned — so a target that gates only ``/_assets/`` would serve
 them openly.
+
+It must protect every directory in ``site.in_place_directories`` too, for the same reason:
+they hold real packages that neither of those prefixes covers. Gate from that field and
+nothing else. Deriving the directories from the entries in ``site.projects`` leaves out
+every directory whose packages were all dropped from the index, and serves those packages
+to anyone.
+
+Under ``assets: redirect`` the command line has already refused, before the build started,
+any in-place directory whose path is not made of letters, digits, ``.``, ``_``, ``-`` and
+``/`` alone, so those are the only names your target will be handed. If your host's
+configuration format cannot carry even some of those safely, raise
+``ghr_pypi.index.RedirectError`` from ``emit``, before writing anything. The command line
+reports it as ``error: <your message>`` and exits 1. Skipping the directory instead would
+publish what is in it.
 
 Register it
 ===========

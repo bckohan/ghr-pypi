@@ -991,3 +991,329 @@ def test_nginx_closing_notes_follow_the_files_gate_and_describe_it(tmp_path):
     # the claim this replaced: /files/ was never behind the map
     assert "only the\n# assets are" not in conf
     assert "is what the map above" not in conf
+
+
+GATE = [
+    'auth_basic "ghr-pypi"',
+    "auth_basic_user_file /etc/nginx/ghr-pypi.htpasswd",
+    "try_files $uri =404",
+]
+
+
+def in_place_entry(directory="wheels", filename="inp-1.0-py3-none-any.whl"):
+    return {
+        "filename": filename,
+        "url": f"../../{directory}/{filename}",
+        "sha256": "cd" * 32,
+        "size": 1,
+        "upload_time": None,
+        "api_url": "",
+        "core_metadata": False,
+        "metadata_api_url": "",
+        "source_repo": "",
+        "yanked": False,
+        "local_path": f"/site/{directory}/{filename}",
+        "site_path": f"{directory}/{filename}",
+    }
+
+
+def with_in_place(projects=None, *directories):
+    """``projects`` plus one in-place wheel per directory (default ``wheels``)."""
+    entries = [
+        in_place_entry(directory, f"inp-{number}.0-py3-none-any.whl")
+        for number, directory in enumerate(directories or ("wheels",), start=1)
+    ]
+    return {**(projects or {}), "inp": entries}
+
+
+def test_in_place_entry_helper_is_local_and_in_place():
+    entry = in_place_entry()
+    assert index.is_local(entry) and index.is_in_place(entry)
+    assert not index.has_copied_files(with_in_place())
+
+
+@pytest.mark.parametrize(
+    "projects",
+    [with_in_place(redirect_projects()), with_in_place(with_local()), with_in_place()],
+    ids=["with-assets", "with-copied", "in-place-only"],
+)
+def test_nginx_gates_each_in_place_directory_in_redirect_mode(tmp_path, projects):
+    # an in-place package is a real file outside /_assets/ and /files/, so
+    # neither of those gates sees it
+    site = context(
+        tmp_path,
+        assets="redirect",
+        projects=projects,
+        in_place_directories=("wheels",),
+    )
+    get_target("nginx").emit(site)
+    blocks = parse_nginx_locations((site.target_dir / "ghr-pypi.conf").read_text())
+    assert set(blocks) == {
+        SERVER,
+        "/",
+        ASSETS,
+        "@ghr_pypi_asset",
+        FILES,
+        "^~ /wheels/",
+    }
+    assert blocks["^~ /wheels/"] == GATE
+    assert blocks[FILES] == GATE
+
+
+def test_nginx_emits_one_block_per_in_place_directory_nested_ones_included(tmp_path):
+    # nginx picks the longest matching prefix, so the nested pair needs both:
+    # dropping the inner one would be harmless, but nothing here relies on that
+    projects = with_in_place(None, "wheels/sub", "dist.d/py_3-x", "wheels", "wheels")
+    site = context(
+        tmp_path,
+        assets="redirect",
+        projects=projects,
+        in_place_directories=("dist.d/py_3-x", "wheels", "wheels/sub"),
+    )
+    get_target("nginx").emit(site)
+    conf = (site.target_dir / "ghr-pypi.conf").read_text()
+    blocks = parse_nginx_locations(conf)
+    in_place = ["^~ /dist.d/py_3-x/", "^~ /wheels/", "^~ /wheels/sub/"]
+    assert [
+        header
+        for header in blocks
+        if header not in {SERVER, "/", ASSETS, "@ghr_pypi_asset", FILES}
+    ] == in_place
+    assert all(blocks[header] == GATE for header in in_place)
+
+
+def test_nginx_in_place_blocks_sit_between_the_files_gate_and_the_notes(tmp_path):
+    site = context(
+        tmp_path,
+        assets="redirect",
+        projects=with_in_place(),
+        in_place_directories=("wheels",),
+    )
+    get_target("nginx").emit(site)
+    conf = (site.target_dir / "ghr-pypi.conf").read_text()
+    files = conf.index("location ^~ /files/")
+    block = conf.index("location ^~ /wheels/")
+    notes = conf.index("The index pages themselves are NOT behind auth_basic")
+    assert files < block < notes
+    closing = conf[block:]
+    # the notes still describe every gate there is
+    assert "/_assets/ and /files/, each gated by its own location block" in closing
+    assert "in place" in closing
+    assert "merge_slashes on" in closing
+    assert "Both prefix gates" not in conf
+    assert "those two\n# blocks" not in conf
+    assert "either prefix" not in conf
+
+
+def test_nginx_notes_mention_in_place_directories_in_every_redirect_build(tmp_path):
+    # fixed text, so it must read correctly with no in-place directory too
+    site = context(tmp_path, assets="redirect", projects=redirect_projects())
+    get_target("nginx").emit(site)
+    conf = (site.target_dir / "ghr-pypi.conf").read_text()
+    assert "in place" in conf[conf.index("The index pages themselves") :]
+    assert "Both prefix gates" not in conf
+
+
+@pytest.mark.parametrize("assets", ["link", "mirror"])
+def test_nginx_leaves_in_place_directories_public_outside_redirect_mode(
+    tmp_path, assets
+):
+    site = context(
+        tmp_path,
+        assets=assets,
+        projects=with_in_place(),
+        in_place_directories=("wheels",),
+    )
+    get_target("nginx").emit(site)
+    blocks = parse_nginx_locations((site.target_dir / "ghr-pypi.conf").read_text())
+    assert set(blocks) == {SERVER, "/"}
+
+
+@pytest.mark.parametrize(
+    "directory",
+    [
+        "my wheels",
+        "wheels;x",
+        'a"b',
+        "a{b",
+        "a$b",
+        "wh\u00e9els",
+        "a/../b",
+        "..",
+        "a/..",
+        "a+b",
+        "a\nb",
+    ],
+)
+def test_nginx_refuses_an_in_place_directory_it_cannot_put_in_a_location(
+    tmp_path, directory
+):
+    # a location header is unquoted nginx syntax: a space ends it, and `;`,
+    # `{` or a newline starts something else in the operator's server block
+    site = context(
+        tmp_path,
+        assets="redirect",
+        projects=with_in_place(redirect_projects(), "wheels", directory),
+        in_place_directories=("wheels", directory),
+    )
+    with pytest.raises(index.RedirectError) as raised:
+        get_target("nginx").emit(site)
+    assert repr(directory) in str(raised.value)
+    # refused before anything is written: no half-configured gate to deploy
+    assert list(site.target_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("assets", ["link", "mirror"])
+def test_nginx_does_not_judge_in_place_directories_it_does_not_gate(tmp_path, assets):
+    site = context(
+        tmp_path,
+        assets=assets,
+        projects=with_in_place(None, "my wheels"),
+        in_place_directories=("my wheels",),
+    )
+    get_target("nginx").emit(site)
+    assert (site.target_dir / "ghr-pypi.conf").is_file()
+
+
+@pytest.mark.parametrize("assets", ["link", "mirror"])
+def test_cloudflare_types_in_place_sidecars_without_caching_them(tmp_path, assets):
+    site = context(
+        tmp_path,
+        assets=assets,
+        projects=with_in_place(None, "wheels/sub", "dist"),
+        in_place_directories=("dist", "wheels/sub"),
+    )
+    get_target("cloudflare").emit(site)
+    rules = parse_cloudflare_headers((site.out_dir / "_headers").read_text())
+    octet = {"Content-Type": "application/octet-stream"}
+    assert rules["/dist/*.metadata"] == octet
+    assert rules["/wheels/sub/*.metadata"] == octet
+    # nothing stops an in-place file changing, so nothing says it is immutable
+    in_place = {path: rule for path, rule in rules.items() if "metadata" in path}
+    assert all("Cache-Control" not in rule for rule in in_place.values())
+    expected = {"/simple/*", "/dist/*.metadata", "/wheels/sub/*.metadata"}
+    if assets == "mirror":
+        expected |= {"/files/*", "/files/*.metadata"}
+    assert set(rules) == expected
+
+
+def test_cloudflare_writes_no_files_rules_for_an_in_place_only_link_build(tmp_path):
+    # /files/* is written exactly when this build put something in files/
+    site = context(
+        tmp_path,
+        assets="link",
+        projects=with_in_place(),
+        in_place_directories=("wheels",),
+    )
+    get_target("cloudflare").emit(site)
+    rules = parse_cloudflare_headers((site.out_dir / "_headers").read_text())
+    assert set(rules) == {"/simple/*", "/wheels/*.metadata"}
+    assert "immutable" not in (site.out_dir / "_headers").read_text()
+
+
+def test_cloudflare_keeps_the_files_rules_beside_in_place_ones(tmp_path):
+    site = context(
+        tmp_path,
+        assets="link",
+        projects=with_in_place(with_local()),
+        in_place_directories=("wheels",),
+    )
+    get_target("cloudflare").emit(site)
+    rules = parse_cloudflare_headers((site.out_dir / "_headers").read_text())
+    assert rules["/files/*"] == {"Cache-Control": "public, max-age=31536000, immutable"}
+    assert rules["/files/*.metadata"] == {"Content-Type": "application/octet-stream"}
+    assert rules["/wheels/*.metadata"] == {"Content-Type": "application/octet-stream"}
+
+
+def test_cloudflare_quotes_an_in_place_directory_in_its_header_rule(tmp_path):
+    # the rule is matched against the request path, which arrives encoded; and
+    # `:` and `*` are placeholder syntax in a _headers path
+    site = context(
+        tmp_path,
+        assets="link",
+        projects=with_in_place(None, "my wheels/a:b*c"),
+        in_place_directories=("my wheels/a:b*c",),
+    )
+    get_target("cloudflare").emit(site)
+    rules = parse_cloudflare_headers((site.out_dir / "_headers").read_text())
+    assert set(rules) == {"/simple/*", "/my%20wheels/a%3Ab%2Ac/*.metadata"}
+
+
+def test_cloudflare_redirect_writes_no_headers_for_in_place_files(tmp_path):
+    # every response is the Worker's there, in-place files included
+    site = context(
+        tmp_path,
+        assets="redirect",
+        projects=with_in_place(),
+        in_place_directories=("wheels",),
+    )
+    get_target("cloudflare").emit(site)
+    assert not (site.out_dir / "_headers").exists()
+    assert (site.out_dir / "_worker.js").is_file()
+
+
+def test_site_context_in_place_directories_defaults_to_none(tmp_path):
+    # defaulted, so a target or a test that builds a SiteContext the way it
+    # did before the field existed keeps constructing
+    assert context(tmp_path).in_place_directories == ()
+
+
+@pytest.mark.parametrize(
+    "projects",
+    [redirect_projects(), with_local(), {}],
+    ids=["assets-only", "copied-only", "empty"],
+)
+def test_nginx_gates_a_configured_directory_the_index_lists_nothing_from(
+    tmp_path, projects
+):
+    # every package the configuration marks in place may have been dropped on
+    # the way to the index — excluded, a duplicate's loser, an unsafe name —
+    # and each is still a file in the served tree. The gate follows the
+    # configuration, not what survived.
+    assert not any(index.is_in_place(e) for files in projects.values() for e in files)
+    site = context(
+        tmp_path,
+        assets="redirect",
+        projects=projects,
+        in_place_directories=("private", "wheels/sub"),
+    )
+    get_target("nginx").emit(site)
+    blocks = parse_nginx_locations((site.target_dir / "ghr-pypi.conf").read_text())
+    assert blocks["^~ /private/"] == GATE
+    assert blocks["^~ /wheels/sub/"] == GATE
+
+
+def test_nginx_gates_from_the_site_context_not_from_the_projects(tmp_path):
+    # one source of truth: an entry's own site_path decides nothing here
+    site = context(
+        tmp_path,
+        assets="redirect",
+        projects=with_in_place(None, "wheels"),
+        in_place_directories=("elsewhere",),
+    )
+    get_target("nginx").emit(site)
+    blocks = parse_nginx_locations((site.target_dir / "ghr-pypi.conf").read_text())
+    assert "^~ /elsewhere/" in blocks
+    assert "^~ /wheels/" not in blocks
+
+
+def test_nginx_refuses_an_unsafe_directory_the_index_lists_nothing_from(tmp_path):
+    site = context(
+        tmp_path,
+        assets="redirect",
+        projects=redirect_projects(),
+        in_place_directories=("my wheels",),
+    )
+    with pytest.raises(index.RedirectError) as raised:
+        get_target("nginx").emit(site)
+    assert "'my wheels'" in str(raised.value)
+    assert list(site.target_dir.iterdir()) == []
+
+
+def test_cloudflare_types_sidecars_of_every_configured_in_place_directory(tmp_path):
+    site = context(
+        tmp_path, assets="link", projects={}, in_place_directories=("private",)
+    )
+    get_target("cloudflare").emit(site)
+    rules = parse_cloudflare_headers((site.out_dir / "_headers").read_text())
+    assert rules["/private/*.metadata"] == {"Content-Type": "application/octet-stream"}

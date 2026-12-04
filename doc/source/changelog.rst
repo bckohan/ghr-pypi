@@ -23,6 +23,52 @@ Changelog
   contain entries with an empty ``api_url`` and ``source_repo`` — the ones
   indexed from ``files``. A third-party redirect target must skip them
   (``index.is_local``) rather than pass them to ``index.asset_id``.
+* A ``files`` entry may now be a mapping, ``{path: ..., in_place: true}``, for
+  packages that already sit inside the output directory: they are indexed and
+  linked where they are instead of being copied into ``<out>/files/``, and
+  their :pep:`658` sidecars are written beside them. An in-place file must be
+  in a subdirectory of ``--out`` other than ``simple/``, ``files/`` and
+  ``_assets/``; the command line checks that before any request. In-place
+  files are not snapshotted, so one changed after a build leaves the index
+  advertising a stale hash until the next build, and they get no ``immutable``
+  cache policy. On a filesystem that ignores letter case the path must be
+  spelled as it is on disk, or the build stops with ``in-place file ... does
+  not match the case of the path on disk (...)``. A sidecar already beside an
+  in-place wheel is replaced when it differs from the wheel's metadata, with a
+  ``warning: ... .metadata replaced`` line. The ``'files' entries must be
+  strings`` validation message now reads ``must be strings or mappings``.
+* A file reached both by an ``in_place`` entry and by a copied glob or
+  directory is served in place, so a recursive glob beside the output
+  directory can sit next to an in-place entry. Only a copied entry that names
+  such a file literally is an error (``is listed both in place and to be
+  copied``).
+* The ``ignoring N file(s) under the output directory`` warning is now two.
+  Paths under ``<out>/files/`` keep the old wording; paths to be copied from
+  anywhere else inside ``--out`` are reported as ``to index files where they
+  sit, list them with 'in_place: true'``.
+* Under ``assets: redirect`` the ``nginx`` target gates each in-place
+  directory — the whole tree beneath it — with its own ``auth_basic``
+  location. Every directory the configuration lists in place is gated, whether
+  or not any package in it reached the index, for as long as the entry stays.
+  A symlink elsewhere in the served tree that points into such a directory is
+  not gated. The command line refuses, before any request or write and for
+  every target, an in-place directory whose path is outside
+  ``[A-Za-z0-9._/-]`` under that mode. The ``cloudflare`` target writes a
+  ``.metadata`` content-type rule per in-place directory, and its Worker types
+  any ``.whl.metadata`` path. A ``RedirectError`` raised by a target's
+  ``emit`` is now reported as ``error: <message>`` rather than escaping.
+* ``FileEntry`` gained a ``site_path`` key, with ``index.is_in_place`` to read
+  it, and ``SiteContext`` gained ``in_place_directories``. For authors of
+  third-party targets: a local entry is no longer necessarily under
+  ``files/``; ``index.has_local_files`` is renamed ``index.has_copied_files``
+  (the old name remains as an alias), means "files were copied into
+  ``files/``" and is false for a build whose local files are all in place;
+  ``index.quote_site_path`` URL-encodes a site path as the index links do; and
+  a target that sets ``supports_redirect`` must protect every directory in
+  ``SiteContext.in_place_directories`` as well as ``/files/`` and
+  ``/_assets/``. That field lists every configured in-place directory and must
+  not be re-derived from ``projects``: a package dropped from the index is
+  still on disk.
 
 2026.11.22
 ----------

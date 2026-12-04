@@ -257,12 +257,40 @@ location ^~ /files/ {{
 }}
 """
 
+_IN_PLACE_LOCATION = """
+# --- /{directory}/ (packages indexed in place) ---
+# This build's `files` configuration key marks packages in this directory
+# `in_place: true`: the index links them where they sit, so they are real
+# files outside both /_assets/ and /files/ and neither of those gates sees
+# them. This block puts the directory — everything in it, and everything
+# beneath it — behind the same credentials.
+#
+# It is emitted for every directory the configuration lists in place,
+# whether or not anything in it reached the index: a package that is excluded,
+# or loses to a duplicate filename, is still a file here. Unlike /files/, it
+# lasts only as long as that configuration entry does. Remove the entry and
+# the block goes with it, while the files stay: move them out of the served
+# tree, or keep a gate of your own.
+#
+# It gates this path and no other. A symlink elsewhere in the served tree that
+# points into this directory is a second URL for the same packages, and
+# nothing here covers it.
+#
+# `^~` for the reason given above /_assets/.
+location ^~ /{directory}/ {{
+    auth_basic "ghr-pypi";
+    auth_basic_user_file /etc/nginx/ghr-pypi.htpasswd;
+    try_files $uri =404;
+}}
+"""
+
 _REDIRECT_NOTES = """
-# Both prefix gates above match the normalized URI, so they rely on nginx's
+# Every prefix gate above matches the normalized URI, so they rely on nginx's
 # default `merge_slashes on`: turned off, `//files/...` skips them.
 #
 # The index pages themselves are NOT behind auth_basic — only the packages
 # are: /_assets/ and /files/, each gated by its own location block above.
+# So is each directory of packages indexed in place, when there are any.
 # Uncomment this to gate the pages too:
 #
 #   location /simple/ {{
@@ -272,9 +300,9 @@ _REDIRECT_NOTES = """
 #
 # Public pages listing private files is a legitimate configuration: the
 # filenames are already disclosed by any index, and the packages stay gated.
-# The reverse — gated pages, open packages — is not, and is what those two
+# The reverse — gated pages, open packages — is not, and is what those
 # blocks exist to prevent: the allow-list map bounds what a request under
-# /_assets/ can reach upstream, it is not what keeps either prefix closed.
+# /_assets/ can reach upstream, it is not what keeps any prefix closed.
 """
 
 # Wheel and sdist filenames are `[A-Za-z0-9._+-]` by construction (PEP 427,
@@ -293,6 +321,14 @@ _SAFE_FILENAME = re.compile(r"[A-Za-z0-9._+-]+")
 # treatment. `..` is refused separately: the charset allows dots, and a
 # traversal here would aim the token at an endpoint that is not this asset.
 _SAFE_API_PATH = re.compile(r"/[A-Za-z0-9._/-]*")
+
+# An in-place directory becomes a location prefix, which is *unquoted* nginx
+# syntax in the operator's server block: a space ends it, and a `;`, a brace
+# or a newline starts a directive of someone else's choosing. Unlike a package
+# filename, a directory name is whatever the user called it, so the same
+# refuse-rather-than-escape rule applies. The charset allows dots, hence the
+# separate `..` check where it is used.
+_SAFE_DIRECTORY = re.compile(r"[A-Za-z0-9._/-]+")
 
 # sizeof(void *) on a 64-bit build — the conservative case, since a 32-bit
 # nginx needs less bucket per key.
@@ -366,6 +402,28 @@ def _api_path(api_url: str, filename: str) -> str:
     return path
 
 
+def _in_place_directories(site: SiteContext) -> tuple[str, ...]:
+    """Return the in-place directories to gate, refusing any unsafe to name.
+
+    Every directory the configuration lists in place, not only those
+    ``site.projects`` still has an entry in: an excluded package stays on
+    disk. See ``_SAFE_DIRECTORY`` for the refusal. The CLI makes the same
+    check before it builds anything, so through the CLI this never fires; it
+    is here because a target is callable on its own and this file is what
+    nginx actually enforces. Refusing fails the build; skipping the block
+    instead would publish the packages in that directory.
+    """
+    directories = site.in_place_directories
+    for directory in directories:
+        if not _SAFE_DIRECTORY.fullmatch(directory) or ".." in directory.split("/"):
+            raise index.RedirectError(
+                f"in-place directory {directory!r} is not a path this target "
+                "can put in an nginx location; expected only [A-Za-z0-9._/-] "
+                "and no '..' segment"
+            )
+    return directories
+
+
 def _max_size_note(count: int) -> str:
     """Return the large-index warning note, or "" when it cannot happen."""
     if count <= _DEFAULT_MAX_SIZE:
@@ -426,7 +484,10 @@ class NginxTarget:
         snippet = _SNIPPET.format(root=site.out_dir.resolve())
         written = []
         if site.assets == "redirect":
+            # both of these can refuse the build, so both run before the
+            # first write: a map with no matching gate is not a deployable half
             entries = _asset_map(site)
+            directories = _in_place_directories(site)
             rendered = "".join(
                 f'    "{key}" "{value}";\n' for key, value in sorted(entries.items())
             )
@@ -445,7 +506,12 @@ class NginxTarget:
             )
             # unconditional: files/ is never pruned, so what an earlier build
             # left there must not become public when this one has no local file
-            snippet += _FILES_LOCATION.format() + _REDIRECT_NOTES.format()
+            snippet += _FILES_LOCATION.format()
+            # one block each, a nested pair included: nginx routes to the
+            # longest matching prefix, so the two never interfere
+            for directory in directories:
+                snippet += _IN_PLACE_LOCATION.format(directory=directory)
+            snippet += _REDIRECT_NOTES.format()
         conf = site.target_dir / "ghr-pypi.conf"
         conf.write_text(snippet, encoding="utf-8")
         return (conf, *written)

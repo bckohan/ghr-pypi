@@ -5,7 +5,8 @@ Lists every release in a GitHub repository, collects the ``.whl`` and
 static PyPI-compatible index that GitHub Pages can serve. Links point at the
 release assets' download URLs and, when a hash is available, carry
 ``#sha256=`` fragments so pip verifies the download. Local files are copied
-into the site and linked relatively.
+into the site and linked relatively, unless they are marked as already being
+in it — those are linked where they sit.
 """
 
 import hashlib
@@ -15,11 +16,13 @@ import shutil
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, TypedDict
 
 from jinja2 import (
@@ -51,7 +54,10 @@ class FileEntry(TypedDict):
     diagnostics; not emitted. ``yanked`` is the PEP 592 status: False when not
     yanked, else True or the reason. ``local_path`` is the absolute source path
     of a file indexed from the ``files`` configuration key, empty for a GitHub
-    asset; internal, not emitted.
+    asset; internal, not emitted. ``site_path`` is the POSIX path, relative to
+    the site root, of a local file served where it already sits rather than
+    copied (``wheels/foo-1.0-py3-none-any.whl``), empty otherwise; internal,
+    not emitted. An entry with a ``site_path`` has a ``local_path`` too.
     """
 
     filename: str
@@ -65,6 +71,7 @@ class FileEntry(TypedDict):
     source_repo: str
     yanked: str | bool
     local_path: str
+    site_path: str
 
 
 Projects = dict[str, list[FileEntry]]
@@ -79,13 +86,44 @@ def is_local(entry: FileEntry) -> bool:
     return bool(entry.get("local_path"))
 
 
-def has_local_files(projects: Projects) -> bool:
+def is_in_place(entry: FileEntry) -> bool:
+    """Return True when ``entry`` is a local file served where it already sits.
+
+    Such an entry is local as well (:func:`is_local`): this narrows that, it
+    is not an alternative to it. Read with ``.get`` for the same reason.
+    """
+    return bool(entry.get("site_path"))
+
+
+def has_copied_files(projects: Projects) -> bool:
     """Return True when any indexed file was copied into ``files/`` locally.
 
     Targets use it: outside mirror mode, ``files/`` is written to exactly when
     this is true (an output directory kept from an earlier run may hold more).
+    In-place files do not count — they are local, but nothing is copied for
+    them.
     """
-    return any(is_local(entry) for files in projects.values() for entry in files)
+    return any(
+        is_local(entry) and not is_in_place(entry)
+        for files in projects.values()
+        for entry in files
+    )
+
+
+def has_local_files(projects: Projects) -> bool:
+    """Alias of :func:`has_copied_files`, the name it had before in-place files."""
+    return has_copied_files(projects)
+
+
+def quote_site_path(path: str) -> str:
+    """Return a site-relative POSIX path as it is written in a URL.
+
+    Percent-encoded, keeping the slashes. The one spelling for every place a
+    path the user named is published — a link in the index, a target's rule
+    matched against the request path — because those have to agree with each
+    other and with what a client sends.
+    """
+    return urllib.parse.quote(path)
 
 
 def build_env(templates_dir: Path | None = None) -> Environment:
@@ -239,6 +277,10 @@ def _sha256_digest(asset: dict[str, Any]) -> str | None:
     return None
 
 
+# Immutable, so it is safe to share as a default argument.
+_NONE_IN_PLACE: Mapping[Path, str] = MappingProxyType({})
+
+
 def collect_projects(
     releases: list[dict[str, Any]],
     hash_url: Callable[[str], str] = hash_url,
@@ -249,6 +291,7 @@ def collect_projects(
     *,
     files: Sequence[Path] = (),
     files_first: bool = True,
+    in_place: Mapping[Path, str] = _NONE_IN_PLACE,
 ) -> Projects:
     """Map normalized project names to their release files.
 
@@ -281,11 +324,16 @@ def collect_projects(
     before them when ``files_first``, after them otherwise — so that flag
     decides which copy of a duplicated filename wins. They are always hashed
     from disk; ``missing_digest`` and ``defer_hash`` do not apply to them.
+
+    ``in_place`` maps the members of ``files`` that already sit inside the
+    site to their POSIX path relative to its root. Those are linked there
+    (see :func:`is_in_place`) instead of under ``files/``; every other rule
+    treats them as any local file.
     """
     projects: Projects = {}
     seen: set[str] = set()
     if files_first:
-        _collect_local(files, projects, seen, filters)
+        _collect_local(files, projects, seen, filters, in_place)
     for release in releases:
         if release.get("draft"):
             continue
@@ -352,10 +400,11 @@ def collect_projects(
                     "source_repo": source_repo,
                     "yanked": filters.yank_reason(project, version),
                     "local_path": "",
+                    "site_path": "",
                 }
             )
     if not files_first:
-        _collect_local(files, projects, seen, filters)
+        _collect_local(files, projects, seen, filters, in_place)
     for entries in projects.values():
         entries.sort(key=_file_sort_key)
     return dict(sorted(projects.items()))
@@ -372,7 +421,11 @@ class LocalFileError(RuntimeError):
 
 
 def _collect_local(
-    files: Sequence[Path], projects: Projects, seen: set[str], filters: Filters
+    files: Sequence[Path],
+    projects: Projects,
+    seen: set[str],
+    filters: Filters,
+    in_place: Mapping[Path, str],
 ) -> None:
     """Add each local wheel or sdist in ``files`` to ``projects``.
 
@@ -382,6 +435,10 @@ def _collect_local(
     stricter here: a name outside the package filename character set, or with
     no project name, also warns and skips. A file that cannot be read raises
     :class:`LocalFileError`.
+
+    A path that is a key of ``in_place`` is linked at the site-relative path
+    it maps to; any other at the ``files/`` path :func:`copy_local_files`
+    copies it to.
     """
     for path in files:
         name = path.name
@@ -420,10 +477,19 @@ def _collect_local(
         except OSError as error:
             raise LocalFileError(f"{path}: {error}") from error
         normalized = normalize(project)
+        site_path = in_place.get(path, "")
         projects.setdefault(normalized, []).append(
             {
                 "filename": name,
-                "url": f"../../files/{normalized}/{name}",
+                # relative to simple/<project>/, like every link into the
+                # site. The filename is already URL-safe; the directories of
+                # an in-place file are whatever the user named them, so that
+                # path is quoted (keeping its slashes)
+                "url": (
+                    f"../../{quote_site_path(site_path)}"
+                    if site_path
+                    else f"../../files/{normalized}/{name}"
+                ),
                 "sha256": sha256,
                 "size": stat.st_size,
                 # the only timestamp a bare file has; omitting it would make
@@ -437,6 +503,7 @@ def _collect_local(
                 "source_repo": "",
                 "yanked": filters.yank_reason(project, version),
                 "local_path": str(path),
+                "site_path": site_path,
             }
         )
 
@@ -445,7 +512,8 @@ def copy_local_files(projects: Projects, out_dir: Path) -> None:
     """Copy every local entry into ``out_dir/files/<project>/``.
 
     Local files have no URL of their own, so they are served from the site
-    under every ``assets`` mode. A destination already holding the same bytes
+    under every ``assets`` mode. An in-place entry is already in the site and
+    is left alone. A destination already holding the same bytes
     is reused; otherwise the copy is staged in a ``.part`` file so a failure
     never leaves a truncated package where the index points. The staged copy
     is hashed and must match the hash recorded at collection, otherwise an
@@ -459,7 +527,7 @@ def copy_local_files(projects: Projects, out_dir: Path) -> None:
     for project, files in projects.items():
         project_dir = out_dir / "files" / project
         for entry in files:
-            if not is_local(entry):
+            if not is_local(entry) or is_in_place(entry):
                 continue
             dest = project_dir / entry["filename"]
             replacing = dest.is_file()
@@ -555,7 +623,7 @@ def redirect_urls(projects: Projects) -> None:
     for files in projects.values():
         for entry in files:
             if is_local(entry):
-                continue  # served from files/, never from GitHub
+                continue  # served from the site itself, never from GitHub
             if not entry["api_url"]:
                 raise RedirectError(
                     f"{entry['filename']} has no asset API URL; "
@@ -580,7 +648,7 @@ def write_manifest(projects: Projects, out_dir: Path) -> Path:
     for files in projects.values():
         for entry in files:
             if is_local(entry):
-                continue  # served from files/, never from GitHub
+                continue  # served from the site itself, never from GitHub
             record: dict[str, Any] = {
                 "repo": entry["source_repo"],
                 "filename": entry["filename"],
@@ -635,7 +703,7 @@ def mirror_files(
         project_dir = out_dir / "files" / project
         for entry in files:
             if is_local(entry):
-                continue  # served from files/, never from GitHub
+                continue  # served from the site itself, never from GitHub
             relative_url = f"../../files/{project}/{entry['filename']}"
             dest = project_dir / entry["filename"]
             if (
@@ -725,16 +793,34 @@ def metadata_path(wheel: Path) -> Path:
     return wheel.with_name(wheel.name + ".metadata")
 
 
+def _site_file(entry: FileEntry, project: str, out_dir: Path) -> Path:
+    """Return where ``entry``'s file is on disk once it is in the site.
+
+    An in-place file is wherever the user keeps it; anything else the build
+    put in the site itself — copied or mirrored — is under ``files/``.
+    """
+    if is_in_place(entry):
+        return Path(entry["local_path"])
+    return out_dir / "files" / project / entry["filename"]
+
+
 def extract_metadata(
     projects: Projects, out_dir: Path, *, local_only: bool = False
 ) -> None:
-    """Extract PEP 658 core metadata from wheels under ``files/``, mirrored and local.
+    """Extract PEP 658 core metadata from the wheels the site itself serves.
 
-    Reads ``*.dist-info/METADATA`` from each mirrored ``.whl``, writes it
-    beside the wheel as ``<filename>.metadata``, and records its sha256 on
-    the entry. Extraction failures warn and leave the entry without
+    Those are the mirrored and copied wheels under ``files/`` and the local
+    wheels served in place. Reads ``*.dist-info/METADATA`` from each ``.whl``,
+    writes it beside the wheel as ``<filename>.metadata``, and records its
+    sha256 on the entry. Extraction failures warn and leave the entry without
     metadata. With ``local_only`` only entries from the ``files`` key are
-    read — the modes other than mirror have nothing else in ``files/``.
+    read — the modes other than mirror serve no other wheel themselves.
+
+    A sidecar already holding the same bytes is not rewritten: beside an
+    in-place wheel it is a file in a directory the user owns, and a build that
+    changes nothing should touch nothing there. For the same reason one that
+    differs is replaced with a warning there, and silently under ``files/``,
+    which is the build's own tree.
     """
     for project, files in projects.items():
         for entry in files:
@@ -742,7 +828,7 @@ def extract_metadata(
                 local_only and not is_local(entry)
             ):
                 continue
-            wheel = out_dir / "files" / project / entry["filename"]
+            wheel = _site_file(entry, project, out_dir)
             try:
                 payload = read_wheel_metadata(wheel)
             except (OSError, zipfile.BadZipFile) as error:
@@ -753,7 +839,22 @@ def extract_metadata(
                 )
                 entry["core_metadata"] = False
                 continue
-            metadata_path(wheel).write_bytes(payload)
+            sidecar = metadata_path(wheel)
+            try:
+                current = sidecar.read_bytes()
+            except OSError:
+                # absent, or something the write below will report properly
+                current = None
+            if current != payload:
+                if current is not None and is_in_place(entry):
+                    # before the write, so a write that then fails has
+                    # already said which of the user's files it was after
+                    print(
+                        f"warning: {entry['site_path']}.metadata replaced: "
+                        "it did not match the wheel's metadata",
+                        file=sys.stderr,
+                    )
+                sidecar.write_bytes(payload)
             entry["core_metadata"] = hashlib.sha256(payload).hexdigest()
 
 

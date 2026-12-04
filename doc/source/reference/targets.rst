@@ -42,15 +42,48 @@ plain class in your own package satisfies it structurally. Everything below live
 .. autoclass:: ghr_pypi.index.FileEntry
 
 Not every entry is a GitHub release asset. One indexed from :ref:`config-files` is a real
-file the build has already copied to ``out_dir/files/<project>/<filename>``, and it has an
+file in the site, and it has an
 empty ``api_url`` and an empty ``source_repo``. A target that derives anything from those
 fields — a redirect-capable target building its allow-list, above all — must skip such an
-entry rather than derive an asset id from it. Two helpers in ``ghr_pypi.index`` answer the
-question, and should be used instead of reading ``local_path`` directly:
+entry rather than derive an asset id from it.
+
+Nor is every local entry under ``files/``. By default the build has already copied the file
+to ``out_dir/files/<project>/<filename>``. One from an entry marked
+:ref:`in_place <config-files-in-place>` was never copied: it is served from wherever it
+already sat inside ``out_dir``, and its ``site_path`` says where —
+``wheels/foo-1.0-py3-none-any.whl``, a POSIX path relative to the site root, not
+URL-encoded. ``site_path`` is empty for every other entry, and an entry that has one has a
+``local_path`` too: in place narrows local, it is not an alternative to it.
+
+Helpers in ``ghr_pypi.index`` answer these questions, and should be used instead of
+reading ``local_path`` or ``site_path`` directly — they tolerate an entry built without the
+key:
 
 .. autofunction:: ghr_pypi.index.is_local
 
+.. autofunction:: ghr_pypi.index.is_in_place
+
+.. autofunction:: ghr_pypi.index.has_copied_files
+
 .. autofunction:: ghr_pypi.index.has_local_files
+
+Note what ``has_copied_files`` does and does not say. It answers "did this build copy
+anything into ``files/``?", which is the question a target writing rules for that prefix
+has. It is **false** for a build whose only local files are in place, even though
+``is_local`` is true for each of them. ``has_local_files`` is the name it had before in-place
+files existed, when the two questions were one; it is kept as an alias.
+
+The places a build serves in-place packages from are **not** among these helpers, and are
+not to be worked out from the entries. They are
+:attr:`SiteContext.in_place_directories <ghr_pypi.targets.SiteContext.in_place_directories>`:
+every directory the configuration lists in place, including one none of whose packages
+became an entry. A package that is excluded, loses a duplicate-filename contest or is
+skipped for its name leaves ``projects`` and stays on disk, so a list derived from
+``site_path`` would be short by exactly the directories a gate matters most for. Those
+directories are plain POSIX paths; one more helper writes such a path the way the index
+links do, for a rule that is matched against a request path:
+
+.. autofunction:: ghr_pypi.index.quote_site_path
 
 .. autofunction:: ghr_pypi.targets.get_target
 
@@ -81,6 +114,25 @@ Declaring it also commits the target to protecting ``/files/``, not only ``/_ass
 ``assets: redirect`` the site can contain private packages there — local :ref:`config-files`
 are copied into the site rather than redirected, and an output directory kept between builds
 is never pruned — so a target that gates only ``/_assets/`` would serve them openly.
+
+The same commitment covers every directory in ``site.in_place_directories``. Packages
+indexed :ref:`in place <config-files-in-place>` are real files outside both prefixes, in
+directories of the user's own naming, so neither of those gates sees them. A target that
+authenticates every request, as the ``cloudflare`` Worker does, has nothing to add; one that
+gates by path, as ``nginx`` does, needs a gate per directory.
+
+That field is what must be gated, and it is deliberately not derived from ``projects``. It
+holds every directory the *configuration* lists in place. A package in one of them that is
+excluded, loses a duplicate-filename contest or is skipped for an unpublishable name never
+becomes an entry in ``projects`` — and is still a file in the served tree. A target that
+gated only the directories its entries point into would serve those packages to anyone.
+
+Under ``assets: redirect`` the command line refuses, before the build starts, any in-place
+directory whose path does not fully match ``[A-Za-z0-9._/-]+`` (see :ref:`cli`), so a
+redirect-capable target is only ever handed names from that set. If a name still cannot be
+expressed safely in whatever the target writes, raise ``ghr_pypi.index.RedirectError``
+rather than skip it — skipping publishes the packages. The command line prints that
+exception's message as ``error: <message>`` and exits 1.
 
 Leaving it out of :class:`~ghr_pypi.targets.Target` is deliberate. A ``@runtime_checkable``
 protocol checks that every named attribute *exists*, so adding this one would make
@@ -162,7 +214,8 @@ Built-in targets
    * - ``nginx``
      - ``<target-out>/ghr-pypi.conf``, plus the allow-list
      - A server-block snippet to ``include``; not a complete ``nginx.conf``. Under
-       ``assets: redirect`` it gains an ``/_assets/`` location and is joined by
+       ``assets: redirect`` it gains an ``/_assets/`` location, a ``/files/`` gate and one
+       gate per in-place directory, and is joined by
        ``<target-out>/ghr-pypi-assets.conf``, included at **http** level.
 
 ``cloudflare``
@@ -177,7 +230,7 @@ consumed by the host itself.
 
 ``/simple/*`` is given a short ``max-age`` with ``must-revalidate``: the index changes on
 every release. Under ``assets: mirror``, and under ``assets: link`` whenever the build
-indexed local :ref:`config-files`, two more rules are added — ``/files/*`` is
+copied local :ref:`config-files` into the site, two more rules are added — ``/files/*`` is
 ``immutable`` with a one-year ``max-age``, because a mirrored or local file never changes
 under a given filename, and ``/files/*.metadata`` is pinned to ``application/octet-stream``,
 which
@@ -186,10 +239,27 @@ carries no ``Cache-Control`` of its own on purpose: Pages joins the headers of e
 rule, so it inherits immutability from ``/files/*`` above it, and a second copy could only
 drift out of step with the first.
 
-Under ``assets: link`` with no local files neither ``/files/`` rule is written, because
-there is no ``files/`` directory to describe. Both rules state a ``public`` cache policy, and
-nothing in this shape authenticates anyone: local files are as public as the rest of the
-site.
+Under ``assets: link`` with no copied local files neither ``/files/`` rule is written,
+because there is no ``files/`` directory to describe — that includes a build whose local
+files are all served :ref:`in place <config-files-in-place>`. Both rules state a ``public``
+cache policy, and nothing in this shape authenticates anyone: local files are as public as
+the rest of the site.
+
+Each directory the configuration lists in place (``site.in_place_directories``) gets one
+rule of its own, under both of these modes — ``/<directory>/*.metadata``, pinned to
+``application/octet-stream`` for the same reason as above, with the directory URL-encoded as
+the index links encode it, by the same function:
+
+.. code-block:: text
+
+   /wheels/*.metadata
+     Content-Type: application/octet-stream
+
+That is all. There is **no** ``Cache-Control`` rule for an in-place directory: nothing stops
+a file changing where it sits, so the target does not call it immutable, and it is served
+under whatever Pages applies by default. The rule is written per directory whether or not
+:ref:`config-metadata` is on, and whether or not any package in the directory reached the
+index.
 
 Under ``assets: redirect`` it writes the redirector **instead**, and **no** ``_headers`` file
 at all:
@@ -228,6 +298,14 @@ check under ``github``, where there is no per-repository decision for a file tha
 repository. The Worker serves a 200 under ``/files/`` with
 ``private, max-age=31536000, immutable``, and a ``/files/`` path ending in ``.metadata`` as
 ``application/octet-stream``. Local files never appear in ``_assets/manifest.json``.
+
+Files served :ref:`in place <config-files-in-place>` need nothing extra either, and for the
+same reason: they are static files, and no request reaches one without passing the Worker's
+authentication first. What differs is the caching. Outside ``/files/`` and ``/_assets/`` the
+Worker cannot know a file is the build's own, so a 200 for an in-place package gets the
+index pages' policy — ``private, max-age=300`` — and not the immutable year. Its sidecar is
+recognised by suffix alone: any 200 whose path ends in ``.whl.metadata`` is served as
+``application/octet-stream``, wherever it is.
 
 A build from ``files`` alone needs no GitHub token, but what this target generates does not
 change with it: under ``auth: basic``, ``SETUP.md`` still lists ``GHR_PYPI_TOKEN`` as one of
@@ -271,7 +349,8 @@ Under ``assets: redirect``
 
 Everything above still applies — the site is still served from ``root`` — and three things are
 added: the ``/_assets/`` gate, the allow-list, and the ``/files/`` gate for local
-:ref:`config-files`. The redirector is stock
+:ref:`config-files` — plus one more gate for each directory of packages indexed
+:ref:`in place <config-files-in-place>`. The redirector is stock
 nginx: ``map``, ``auth_basic``, ``try_files`` and
 ``proxy_pass`` are all compiled in by default, so there is no njs, no ``auth_request``, and no
 module to install.
@@ -300,10 +379,46 @@ module to install.
    empty one is enough. ``ghr-pypi-assets.conf`` is still written, with an empty map, and
    still has to be included at ``http`` level.
 
-   The snippet ends with a note that both prefix gates match the normalized URI and so rely on
-   nginx's default ``merge_slashes on``: turned off, ``//files/...`` skips them. The same
-   note says the index pages are not behind ``auth_basic``, only the packages under
-   ``/_assets/`` and ``/files/``, and offers a stanza that gates ``/simple/`` too.
+   After the ``/files/`` block comes one ``location ^~ /<directory>/`` block for each
+   directory in ``site.in_place_directories`` — every directory the configuration lists
+   packages in :ref:`in place <config-files-in-place>` — with the same
+   ``auth_basic`` realm, the same ``auth_basic_user_file`` and ``try_files $uri =404``. The
+   directories are sorted, and a nested pair — ``wheels`` and ``wheels/old`` — gets a block
+   each; nginx routes to the longest matching prefix. A directory is gated whether or not
+   any of its packages reached the index: one that is excluded, loses a duplicate filename
+   or is skipped for its name is still a file under ``root``. Four things about these
+   blocks differ from ``/files/``, and each is a limit on what they promise:
+
+   * **They follow the configuration.** ``/files/`` is gated in every redirect build; an
+     in-place directory is gated only while an ``in_place`` entry lists a package in it.
+     Drop the entry from ``files`` and the next snippet has no block for the directory,
+     while the packages are still under ``root``. The generated comment says so in the
+     block itself. Remove the files, or keep a gate of your own.
+   * **They gate the whole tree.** The prefix covers everything in the directory and
+     everything beneath it, packages or not.
+   * **They gate the real directory only.** A symlink elsewhere in the served tree that
+     points into an in-place directory — ``site/alias -> real`` — is a second URL for the
+     same packages, ``/alias/...``, and no block covers it. The build gates the directory
+     the files resolve to and does not look for links to it.
+   * **Not every directory name is accepted.** A location prefix is unquoted nginx syntax —
+     a space ends it, and a ``;``, a brace or a newline starts a directive of someone else's
+     choosing — so a directory whose site-relative path is not made entirely of letters,
+     digits, ``.``, ``_``, ``-`` and ``/`` is refused rather than escaped. The command line
+     does that before the build starts, for every target, with ``error: in-place directory
+     '...' cannot be password-protected under 'assets: redirect'; use only letters, digits,
+     '.', '_' and '-' in its path`` — see :ref:`cli`. The target checks again for itself,
+     for a caller that is not the command line: ``emit`` raises ``RedirectError`` before
+     writing either file for such a name, or for one with a ``..`` component.
+
+   Under ``assets: link`` and ``mirror`` an in-place directory changes nothing in the
+   snippet: there is no block for it and no restriction on its name, and it is as public as
+   the rest of ``root``. ``default_type`` already types its ``.metadata`` sidecars.
+
+   The snippet ends with a note that every prefix gate matches the normalized URI and so
+   relies on nginx's default ``merge_slashes on``: turned off, ``//files/...`` skips them.
+   The same note says the index pages are not behind ``auth_basic``, only the packages under
+   ``/_assets/`` and ``/files/`` — and each in-place directory, when there are any — and
+   offers a stanza that gates ``/simple/`` too.
 
 ``<target-out>/ghr-pypi-assets.conf``
    The allow-list, as a generated ``map`` from published ``_assets/`` URI to GitHub asset API

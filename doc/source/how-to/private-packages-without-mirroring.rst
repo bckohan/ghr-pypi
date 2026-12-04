@@ -202,7 +202,9 @@ run separate indexes.
 
 Files indexed from :ref:`config-files` are the exception to per-repository downloads. They
 are static files in the site with no source repository, so the gate is the only check: every
-token that can read the gate repository can download every local file.
+token that can read the gate repository can download every local file. That holds for files
+served :ref:`in place <config-files-in-place>` exactly as for copied ones — the Worker sees
+every request, wherever in the site the file is.
 
 The failure map, which is deliberately different from shared-credential mode:
 
@@ -342,6 +344,42 @@ unauthenticated.
 ``^~`` tells nginx to stop considering regex locations once this prefix is the longest match.
 It is demonstrated rather than asserted: every test in ``tests/test_nginx_live.py`` runs
 against a server block containing exactly that hostile neighbour.
+
+Packages indexed in place
+-------------------------
+
+A :ref:`config-files` entry marked :ref:`in_place <config-files-in-place>` leaves its
+packages where they already sit in the served tree, outside both ``/_assets/`` and
+``/files/``. The snippet therefore carries one more block for each directory the
+configuration lists them in — ``location ^~ /wheels/`` for ``site/wheels/`` — with the same
+``auth_basic`` and the same ``htpasswd`` file. Four things about those blocks are not true
+of ``/files/``:
+
+* **The gate follows the configuration.** ``/files/`` is gated in every build under this
+  mode. An in-place directory is gated because this build's ``files`` key lists a package
+  in it, and for no other reason. That is enough even when none of its packages reached the
+  index — one that is :ref:`excluded <config-exclude>`, or loses a duplicate filename to
+  another source, is still a file in the served tree, and its directory still gets the
+  block. But remove the entry, rebuild, deploy the new snippet, and the directory is served
+  openly — with the packages still in it. When you stop listing a directory, remove the
+  files from the served tree, or write the ``location`` into your own ``server`` block where
+  a rebuild cannot take it away.
+* **Everything under the directory is gated**, packages or not. That is the safe direction,
+  but it will surprise you if the directory also holds something public.
+* **Only the directory's own path is gated.** A symlink elsewhere in the served tree that
+  points into an in-place directory — ``site/alias -> wheels`` — is a second URL for the
+  same packages, and nothing gates it: the build writes a block for the real directory and
+  does not know the link exists. Keep no such link in a private site.
+* **The build refuses a directory it cannot name safely.** A location prefix is unquoted
+  nginx syntax, so the directory's path may hold only letters, digits, ``.``, ``_``, ``-``
+  and ``/``. Otherwise the run ends, before the first request and before anything is
+  written, with
+  ``error: in-place directory '...' cannot be password-protected under 'assets: redirect';
+  use only letters, digits, '.', '_' and '-' in its path``. Rename the directory.
+
+On Cloudflare the gate itself never arises: every request passes the Worker, in-place
+directories and anything linked to them included. The restriction on directory names is the
+mode's, though, and applies there as well.
 
 Install from it
 ===============
