@@ -3,6 +3,12 @@
 Changelog
 =========
 
+2026.12.04.1
+------------
+
+* Allow files configurations to use the directory in place instead of copying.
+
+
 2026.12.04
 ----------
 
